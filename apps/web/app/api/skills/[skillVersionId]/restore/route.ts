@@ -23,7 +23,7 @@ interface RestoreRouteContext {
 }
 
 export async function POST(request: NextRequest, context: RestoreRouteContext) {
-  const authentication = authenticatedMutation(request);
+  const authentication = await authenticatedMutation(request);
   if (authentication.kind === "unavailable") {
     return apiFailure({
       status: 503,
@@ -73,7 +73,7 @@ export async function POST(request: NextRequest, context: RestoreRouteContext) {
   }
   const result = await requestControlPlane({
     configuration: authentication.configuration,
-    bearerToken: authentication.session.bearerToken,
+    credential: authentication.credential,
     path: `/v1/skills/${encodeURIComponent(params.data.skillVersionId)}/restore`,
     method: "POST",
     body: body.data,

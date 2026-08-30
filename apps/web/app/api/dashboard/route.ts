@@ -14,7 +14,7 @@ export const dynamic = "force-dynamic";
 export const runtime = "nodejs";
 
 export async function GET(request: NextRequest) {
-  const authentication = authenticateHostedRequest(request);
+  const authentication = await authenticateHostedRequest();
   if (authentication.kind === "unavailable") {
     return apiFailure({
       status: 503,
@@ -46,7 +46,7 @@ export async function GET(request: NextRequest) {
       : `?runtime=${encodeURIComponent(query.data.runtime)}`;
   const result = await requestControlPlane({
     configuration: authentication.configuration,
-    bearerToken: authentication.session.bearerToken,
+    credential: authentication.credential,
     path: `/v1/dashboard${queryString}`,
     parse: (payload) => DashboardSnapshotSchema.parse(payload),
   });
