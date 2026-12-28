@@ -19,3 +19,7 @@ supabase/.temp/
 .env
 .env.*
 !.env.example
+release/
+dist-orchestrator/
+apps/macos/.build/
+apps/macos/build/

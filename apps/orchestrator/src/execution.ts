@@ -1,6 +1,6 @@
 import { z } from "zod";
 
-export const ExecutionBackendSchema = z.enum(["local-static", "codebuild"]);
+export const ExecutionBackendSchema = z.enum(["local-static", "local-project", "codebuild"]);
 export type ExecutionBackend = z.infer<typeof ExecutionBackendSchema>;
 
 export const ExecutionResultSchema = z
@@ -41,12 +41,15 @@ export class EngineeringExecutionStoppedError extends Error {
 
 export interface ProjectExecutor {
   readonly backend: ExecutionBackend;
+  /** True when the operator's own checks run on every result, so a wrong automatic merge cannot go unnoticed. */
+  readonly runsChecks?: boolean;
 
   execute(input: {
     readonly taskId: string;
     readonly integrationCommit: string;
     readonly workspace: string;
     readonly expectedPlan: "package" | "static-site";
+    readonly signal?: AbortSignal | undefined;
     readonly shouldContinue?: () => Promise<boolean>;
     readonly onExecutionStarted?: (input: {
       readonly backend: ExecutionBackend;

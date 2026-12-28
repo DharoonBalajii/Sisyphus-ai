@@ -34,6 +34,9 @@ export function renderCursorDecision(decision: SupervisionDecision): CursorHookR
     case "tool-request-decision":
       switch (decision.action) {
         case "allow":
+          // The hook reference documents no neutral answer: `permission` is not optional, and a
+          // response that does not match the schema blocks the tool. Cursor's maintainers say that
+          // this value does not override the editor's own approval prompt.
           return { permission: "allow" };
         case "observe-denial":
           return {};

@@ -1,0 +1,12 @@
+{
+  "hook_event_name": "event",
+  "input": {
+    "event": {
+      "id": "event-2",
+      "type": "session.idle",
+      "properties": {
+        "sessionID": "opencode-session-1"
+      }
+    }
+  }
+}

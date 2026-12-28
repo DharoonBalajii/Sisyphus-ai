@@ -5,18 +5,38 @@ import {
   randomBytes,
   randomUUID,
 } from "node:crypto";
-import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
+import { mkdir, open, readFile, readdir, rename, rm, stat } from "node:fs/promises";
 import { join } from "node:path";
 
 const NONCE_BYTES = 12;
 const TAG_BYTES = 16;
 const KEY_BYTES = 32;
 const FORMAT_VERSION = 1;
+const FILE_SUFFIX = ".evidence";
+const WRITE_SUFFIX = ".tmp";
+const STAT_CONCURRENCY = 64;
+
+const HANDLE = /^[0-9a-f-]{36}$/u;
+
+async function unlessMissing<T>(operation: Promise<T>): Promise<T | undefined> {
+  try {
+    return await operation;
+  } catch (error: unknown) {
+    if (error instanceof Error && "code" in error && error.code === "ENOENT") return undefined;
+    throw error;
+  }
+}
 
 export interface EvidenceRecord {
   readonly handle: string;
   readonly digest: string;
   readonly redactedExcerpt: string;
+}
+
+export interface EvidenceFile {
+  readonly handle: string;
+  readonly bytes: number;
+  readonly modifiedAt: Date;
 }
 
 interface StoreEvidenceInput {
@@ -42,7 +62,7 @@ export class EncryptedEvidenceVault {
   }
 
   async store(input: StoreEvidenceInput): Promise<EvidenceRecord> {
-    await mkdir(this.#directory, { recursive: true });
+    await mkdir(this.#directory, { recursive: true, mode: 0o700 });
     const handle = randomUUID();
     const nonce = randomBytes(NONCE_BYTES);
     const cipher = createCipheriv("aes-256-gcm", this.#key, nonce);
@@ -58,9 +78,21 @@ export class EncryptedEvidenceVault {
       ciphertext,
     ]);
     const destination = this.#path(handle);
-    const temporary = `${destination}.${randomUUID()}.tmp`;
-    await writeFile(temporary, payload, { flag: "wx", mode: 0o600 });
-    await rename(temporary, destination);
+    const temporary = `${destination}.${randomUUID()}${WRITE_SUFFIX}`;
+    try {
+      const file = await open(temporary, "wx", 0o600);
+      try {
+        await file.writeFile(payload);
+        // The journal commits a reference to this file, so its content has to be on disk first.
+        await file.sync();
+      } finally {
+        await file.close();
+      }
+      await rename(temporary, destination);
+    } catch (error: unknown) {
+      await rm(temporary, { force: true });
+      throw error;
+    }
 
     return {
       handle,
@@ -76,15 +108,52 @@ export class EncryptedEvidenceVault {
     const nonce = payload.subarray(1, 1 + NONCE_BYTES);
     const tag = payload.subarray(1 + NONCE_BYTES, 1 + NONCE_BYTES + TAG_BYTES);
     const ciphertext = payload.subarray(1 + NONCE_BYTES + TAG_BYTES);
-    const decipher = createDecipheriv("aes-256-gcm", this.#key, nonce);
+    const decipher = createDecipheriv("aes-256-gcm", this.#key, nonce, {
+      authTagLength: TAG_BYTES,
+    });
     decipher.setAAD(Buffer.from(handle, "utf8"));
     decipher.setAuthTag(tag);
     return Buffer.concat([decipher.update(ciphertext), decipher.final()]).toString("utf8");
   }
 
+  async files(): Promise<readonly EvidenceFile[]> {
+    const stored = await this.#entries((name) => HANDLE.test(name.replace(FILE_SUFFIX, "")));
+    return stored.map(({ name, bytes, modifiedAt }) => ({
+      handle: name.replace(FILE_SUFFIX, ""),
+      bytes,
+      modifiedAt,
+    }));
+  }
+
+  async remove(handle: string): Promise<void> {
+    await rm(this.#path(handle), { force: true });
+  }
+
+  /** Removes what a crash left behind in the middle of a write. */
+  async removeAbandonedWrites(before: Date): Promise<void> {
+    for (const { name, modifiedAt } of await this.#entries((name) => name.endsWith(WRITE_SUFFIX))) {
+      if (modifiedAt < before) await rm(join(this.#directory, name), { force: true });
+    }
+  }
+
+  async #entries(
+    matches: (name: string) => boolean,
+  ): Promise<readonly { name: string; bytes: number; modifiedAt: Date }[]> {
+    const names = (await unlessMissing(readdir(this.#directory)))?.filter(matches) ?? [];
+    const entries: { name: string; bytes: number; modifiedAt: Date }[] = [];
+    for (let start = 0; start < names.length; start += STAT_CONCURRENCY) {
+      const batch = names.slice(start, start + STAT_CONCURRENCY).map(async (name) => {
+        const stats = await unlessMissing(stat(join(this.#directory, name)));
+        return stats === undefined ? [] : [{ name, bytes: stats.size, modifiedAt: stats.mtime }];
+      });
+      entries.push(...(await Promise.all(batch)).flat());
+    }
+    return entries;
+  }
+
   #path(handle: string): string {
-    if (!/^[0-9a-f-]{36}$/u.test(handle)) throw new Error("Invalid evidence handle.");
-    return join(this.#directory, `${handle}.evidence`);
+    if (!HANDLE.test(handle)) throw new Error("Invalid evidence handle.");
+    return join(this.#directory, `${handle}${FILE_SUFFIX}`);
   }
 }
 

@@ -16,6 +16,20 @@ export function csrfTokenForAccessToken(accessToken: string): string {
     .digest("hex");
 }
 
+// Supabase replaces the access token about once an hour. The session ID stays
+// the same, so an open dashboard keeps a CSRF token that the server accepts.
+export function csrfTokenForSession(input: {
+  readonly sessionId: string;
+  readonly subjectId: string;
+}): string {
+  return createHash("sha256")
+    .update("sisyphus-hosted-csrf:v3\0", "utf8")
+    .update(input.subjectId, "utf8")
+    .update("\0", "utf8")
+    .update(input.sessionId, "utf8")
+    .digest("hex");
+}
+
 export function requestPassesMutationGuards(input: {
   headers: Headers;
   publicOrigin: string;

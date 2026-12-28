@@ -1,15 +1,19 @@
 import { createHash, timingSafeEqual } from "node:crypto";
 import { access } from "node:fs/promises";
+import { homedir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
   app,
   BrowserWindow,
+  dialog,
   ipcMain,
+  powerSaveBlocker,
   safeStorage,
   session,
   utilityProcess,
   type IpcMainInvokeEvent,
+  type OpenDialogOptions,
   type UtilityProcess,
 } from "electron";
 import { z } from "zod";
@@ -18,7 +22,6 @@ import {
   verifyLocalChallenge,
 } from "@sisyphus/local-protocol";
 import {
-  ApiErrorSchema,
   DashboardQuerySchema,
   DashboardSnapshotSchema,
   CreateCustomSkillSchema,
@@ -31,8 +34,15 @@ import {
   RestoreSkillRequestSchema,
   RestoreSkillResponseSchema,
   ResolveSkillImprovementProposalSchema,
+  SkillRegistrySyncRequestSchema,
+  SkillRegistrySyncResponseSchema,
   type HostContext,
 } from "@sisyphus/ui/contracts";
+import {
+  ControlPlaneRequestError,
+  requestControlPlane,
+  skillSyncTimeoutMilliseconds,
+} from "./control-plane-request.js";
 import { DeviceSecretStore, type DeviceSecretCipher } from "./device-secrets.js";
 import {
   localWorkerUrl,
@@ -49,7 +59,12 @@ import {
   DesktopLoginCredentialsSchema,
   LocalEvidenceResponseSchema,
   desktopChannels,
+  type SkillSyncOutcome,
 } from "./ipc.js";
+import { LocalRunInputSchema } from "./local-run-view.js";
+import { LocalRuns, type SisyphusCommand } from "./local-runs.js";
+import { loginEnvironment } from "./login-environment.js";
+import { nextWorkerRestart } from "./worker-restart.js";
 
 const WorkerCredentialSchema = z
   .string()
@@ -108,17 +123,24 @@ let workerStartupError: string | undefined;
 let workerDesktopToken: string | undefined;
 let mainWindow: BrowserWindow | undefined;
 let workerRestartAttempts = 0;
+let workerHealthySince: number | undefined;
 let workerRestartTimer: ReturnType<typeof setTimeout> | undefined;
 let applicationIsQuitting = false;
+let quitRequested = false;
 const desktopDevelopmentAdminRequired =
   !app.isPackaged && process.env.NODE_ENV !== "production";
 let desktopAuthenticated = !desktopDevelopmentAdminRequired;
+const localRuns = new LocalRuns({
+  command: sisyphusCommand,
+  file: join(app.getPath("userData"), "local-runs.json"),
+});
 
 const WorkerHealthSchema = z
   .object({
     status: z.literal("ok"),
     service: z.literal("sisyphus-worker"),
     version: z.string().min(1),
+    policyExpiredAt: z.string().datetime().optional(),
   })
   .strict();
 
@@ -215,6 +237,13 @@ async function localEvidence(eventId: string) {
   return evidence;
 }
 
+/** Network and parser errors ("fetch failed", a list of schema issues) do not help the user. */
+function workerUnreachableReason(error: unknown): string {
+  return error instanceof Error && error.name === "Error"
+    ? error.message
+    : "No Sisyphus worker answers at the local worker address.";
+}
+
 async function workerHostContext(): Promise<HostContext> {
   const adapterAccess = [
     EnvironmentSchema.SISYPHUS_HOOK_TOKEN !== undefined &&
@@ -264,10 +293,12 @@ async function workerHostContext(): Promise<HostContext> {
       worker: {
         kind: "online",
         version: health.version,
-        pendingUploads: 0,
         policyMode: EnvironmentSchema.SISYPHUS_DESKTOP_MANAGE_WORKER
           ? ManagedWorkerProvisioningConfiguration.kind
           : "external",
+        ...(health.policyExpiredAt === undefined
+          ? {}
+          : { policyExpiredAt: health.policyExpiredAt }),
       },
       localEvidence: evidenceAvailable
         ? { kind: "supported" }
@@ -282,9 +313,7 @@ async function workerHostContext(): Promise<HostContext> {
       kind: "desktop",
       worker: {
         kind: "offline",
-        reason:
-          workerStartupError ??
-          (error instanceof Error ? error.message : "The local worker is unavailable."),
+        reason: workerStartupError ?? workerUnreachableReason(error),
       },
       localEvidence: { kind: "unsupported", reason: "The local worker is offline." },
       adapterAccess,
@@ -399,30 +428,14 @@ async function desktopApiRequest(input: {
   readonly path: string;
   readonly method?: "GET" | "POST" | "DELETE";
   readonly body?: unknown;
+  readonly timeoutMilliseconds?: number;
 }): Promise<unknown> {
   const origin = desktopApiOrigin();
   const token = desktopApiToken();
   if (origin === undefined || token === undefined) {
     throw new Error("The desktop control-plane connection is not configured.");
   }
-  const response = await fetch(`${origin}${input.path}`, {
-    method: input.method ?? "GET",
-    headers: {
-      authorization: `Bearer ${token}`,
-      "content-type": "application/json",
-    },
-    ...(input.body === undefined ? {} : { body: JSON.stringify(input.body) }),
-    redirect: "error",
-    signal: AbortSignal.timeout(10_000),
-  });
-  const payload: unknown = await response.json();
-  if (!response.ok) {
-    const parsed = ApiErrorSchema.safeParse(payload);
-    throw new Error(
-      parsed.success ? parsed.data.message : `Control plane returned HTTP ${response.status}.`,
-    );
-  }
-  return payload;
+  return requestControlPlane({ ...input, origin, token });
 }
 
 async function workerIsOnline(): Promise<boolean> {
@@ -446,6 +459,9 @@ async function workerIsOnline(): Promise<boolean> {
 
 async function waitForWorker(): Promise<void> {
   for (let attempt = 0; attempt < 25; attempt += 1) {
+    if (managedWorker === undefined) {
+      throw new Error("The managed worker stopped before it became healthy.");
+    }
     if (await workerIsOnline()) return;
     await new Promise<void>((resolve) => setTimeout(resolve, 100));
   }
@@ -496,6 +512,8 @@ async function startManagedWorker(): Promise<void> {
     throw new Error("Worker credentials must be distinct.");
   }
   const network = workerNetworkConfiguration();
+  if (applicationIsQuitting) return;
+  workerHealthySince = undefined;
   managedWorker = utilityProcess.fork(workerEntrypoint, [], {
     cwd: userData,
     env: childEnvironment({
@@ -520,26 +538,66 @@ async function startManagedWorker(): Promise<void> {
   managedWorker.once("exit", (code) => {
     managedWorker = undefined;
     if (code !== 0) workerStartupError = `The managed worker exited with code ${code}.`;
-    if (
-      !applicationIsQuitting &&
-      EnvironmentSchema.SISYPHUS_DESKTOP_MANAGE_WORKER &&
-      workerRestartAttempts < 3
-    ) {
-      workerRestartAttempts += 1;
-      const delay = 500 * 2 ** (workerRestartAttempts - 1);
-      workerRestartTimer = setTimeout(() => {
-        workerRestartTimer = undefined;
-        void startManagedWorker().catch((error: unknown) => {
-          workerStartupError =
-            error instanceof Error
-              ? `Worker restart failed: ${error.message}`
-              : "Worker restart failed.";
-        });
-      }, delay);
-    }
+    if (applicationIsQuitting) return;
+    const restart = nextWorkerRestart({
+      previousAttempts: workerRestartAttempts,
+      healthyMilliseconds:
+        workerHealthySince === undefined ? 0 : Date.now() - workerHealthySince,
+    });
+    if (restart === undefined) return;
+    workerRestartAttempts = restart.attempt;
+    workerRestartTimer = setTimeout(() => {
+      workerRestartTimer = undefined;
+      void startManagedWorker().catch((error: unknown) => {
+        workerStartupError =
+          error instanceof Error
+            ? `Worker restart failed: ${error.message}`
+            : "Worker restart failed.";
+      });
+    }, restart.delayMilliseconds);
   });
   await waitForWorker();
+  workerHealthySince = Date.now();
   workerStartupError = undefined;
+}
+
+let commandEnvironment: Promise<NodeJS.ProcessEnv> | undefined;
+
+/** Electron can run a script the way Node.js does, so nobody has to install Node.js for this. */
+async function sisyphusCommand(): Promise<SisyphusCommand> {
+  commandEnvironment ??= app.isPackaged && process.platform !== "win32"
+    ? loginEnvironment({ current: process.env })
+    : Promise.resolve(process.env);
+  const folder = app.isPackaged
+    ? join(process.resourcesPath, "orchestrator")
+    : fileURLToPath(new URL("../dist-orchestrator", import.meta.url));
+  return {
+    executable: process.execPath,
+    arguments: [join(folder, "cli.js")],
+    environment: {
+      ...(await commandEnvironment),
+      ELECTRON_RUN_AS_NODE: "1",
+      SISYPHUS_SKILL_REGISTRY_ROOT: join(folder, "skills"),
+    },
+  };
+}
+
+/** Asks before a run is cut off, then waits until its agents have stopped. */
+function quitAfterRun(): void {
+  if (quitRequested) return;
+  const quitButton = 0;
+  const choice = dialog.showMessageBoxSync({
+    type: "question",
+    buttons: ["Stop the run and quit", "Keep working"],
+    defaultId: 1,
+    cancelId: 1,
+    message: "Sisyphus is still working on your request.",
+    detail: "If you quit now, the agents stop and their unfinished work is lost.",
+  });
+  if (choice !== quitButton) return;
+  quitRequested = true;
+  localRuns.stop();
+  void localRuns.ended().then(() => app.quit());
 }
 
 function createWindow(): BrowserWindow {
@@ -548,17 +606,23 @@ function createWindow(): BrowserWindow {
     height: 900,
     minWidth: 900,
     minHeight: 640,
-    backgroundColor: "#090d12",
+    backgroundColor: "#f6f6f7",
     title: "Sisyphus",
     show: false,
     webPreferences: {
-      preload: fileURLToPath(new URL("./preload.js", import.meta.url)),
+      preload: fileURLToPath(new URL("./preload.cjs", import.meta.url)),
       contextIsolation: true,
       nodeIntegration: false,
       sandbox: true,
     },
   });
   browserWindow.once("ready-to-show", () => browserWindow.show());
+  browserWindow.on("close", (event) => {
+    // On macOS an app goes on without a window. Elsewhere this would end the run.
+    if (process.platform === "darwin" || applicationIsQuitting || !localRuns.busy) return;
+    event.preventDefault();
+    app.quit();
+  });
   browserWindow.once("closed", () => {
     if (mainWindow === browserWindow) mainWindow = undefined;
   });
@@ -712,15 +776,48 @@ ipcMain.handle(
     return desktopApiRequest({ path: `/v1/skill-registry/${encodeURIComponent(skill)}` });
   },
 );
-ipcMain.handle(desktopChannels.skillRegistrySync, async (event: IpcMainInvokeEvent) => {
-  assertDesktopSender(event);
-  assertDesktopAuthenticated();
-  return desktopApiRequest({ path: "/v1/skill-registry/sync", method: "POST" });
-});
+ipcMain.handle(
+  desktopChannels.skillRegistrySync,
+  async (event: IpcMainInvokeEvent, input: unknown): Promise<SkillSyncOutcome> => {
+    assertDesktopSender(event);
+    assertDesktopAuthenticated();
+    const body = SkillRegistrySyncRequestSchema.parse(input ?? {});
+    try {
+      const response = await desktopApiRequest({
+        path: "/v1/skill-registry/sync",
+        method: "POST",
+        body,
+        timeoutMilliseconds: skillSyncTimeoutMilliseconds,
+      });
+      return { kind: "synchronized", result: SkillRegistrySyncResponseSchema.parse(response) };
+    } catch (error: unknown) {
+      if (error instanceof ControlPlaneRequestError && error.code === "skill_source_moved") {
+        return { kind: "source-moved", message: error.message };
+      }
+      throw error;
+    }
+  },
+);
+ipcMain.handle(
+  desktopChannels.skillRegistryActivate,
+  async (event: IpcMainInvokeEvent, skillId: unknown) => {
+    assertDesktopSender(event);
+    assertDesktopAuthenticated();
+    const skill = z.string().regex(/^[a-z0-9-]+$/u).parse(skillId);
+    return desktopApiRequest({
+      path: `/v1/skill-registry/${encodeURIComponent(skill)}/activate`,
+      method: "POST",
+    });
+  },
+);
 ipcMain.handle(desktopChannels.skillRegistrySyncPreview, async (event: IpcMainInvokeEvent) => {
   assertDesktopSender(event);
   assertDesktopAuthenticated();
-  return desktopApiRequest({ path: "/v1/skill-registry/sync/preview", method: "POST" });
+  return desktopApiRequest({
+    path: "/v1/skill-registry/sync/preview",
+    method: "POST",
+    timeoutMilliseconds: skillSyncTimeoutMilliseconds,
+  });
 });
 ipcMain.handle(
   desktopChannels.skillRegistryCustom,
@@ -777,38 +874,117 @@ ipcMain.handle(
   },
 );
 
-await app.whenReady();
-if (app.isPackaged && developmentRendererUrl !== undefined) {
-  throw new Error(
-    "SISYPHUS_DESKTOP_DEV_URL is not permitted in a packaged application.",
-  );
+ipcMain.handle(desktopChannels.localRunView, (event: IpcMainInvokeEvent) => {
+  assertDesktopSender(event);
+  assertDesktopAuthenticated();
+  return localRuns.view();
+});
+ipcMain.handle(desktopChannels.localRunAgents, (event: IpcMainInvokeEvent) => {
+  assertDesktopSender(event);
+  assertDesktopAuthenticated();
+  // The user may just have installed an agent, which can also change the PATH.
+  commandEnvironment = undefined;
+  return localRuns.agents();
+});
+ipcMain.handle(desktopChannels.localRunChooseProject, async (event: IpcMainInvokeEvent) => {
+  assertDesktopSender(event);
+  assertDesktopAuthenticated();
+  const { project } = await localRuns.view();
+  const options: OpenDialogOptions = {
+    title: "Choose a project",
+    buttonLabel: "Choose",
+    defaultPath: project?.path ?? homedir(),
+    properties: ["openDirectory"],
+  };
+  const chosen = await (mainWindow === undefined
+    ? dialog.showOpenDialog(options)
+    : dialog.showOpenDialog(mainWindow, options));
+  const folder = chosen.filePaths[0];
+  if (!chosen.canceled && folder !== undefined) await localRuns.chooseProject(folder);
+  return localRuns.view();
+});
+ipcMain.handle(desktopChannels.localRunStart, async (event: IpcMainInvokeEvent, input: unknown) => {
+  assertDesktopSender(event);
+  assertDesktopAuthenticated();
+  await localRuns.start(LocalRunInputSchema.parse(input));
+  // A laptop that falls asleep would cut the agents off from their service.
+  const awake = powerSaveBlocker.start("prevent-app-suspension");
+  void localRuns.ended().then(() => powerSaveBlocker.stop(awake));
+  return localRuns.view();
+});
+ipcMain.handle(desktopChannels.localRunStop, (event: IpcMainInvokeEvent) => {
+  assertDesktopSender(event);
+  assertDesktopAuthenticated();
+  localRuns.stop();
+  return localRuns.view();
+});
+
+// A second process would share the worker, its port, and the stored device
+// secrets with the first one. It must leave before it touches any of them.
+if (app.requestSingleInstanceLock()) {
+  // Electron becomes ready only after this file has loaded. An "await" here would wait forever.
+  startApplication().catch((error: unknown) => {
+    dialog.showErrorBox("Sisyphus could not start", error instanceof Error ? error.message : "The reason is unknown.");
+    app.exit(1);
+  });
+} else {
+  app.quit();
 }
-try {
-  await startManagedWorker();
-} catch (error: unknown) {
-  workerStartupError =
-    error instanceof Error ? error.message : "The managed worker could not start.";
+
+async function startApplication(): Promise<void> {
+  await app.whenReady();
+  if (app.isPackaged && developmentRendererUrl !== undefined) {
+    throw new Error(
+      "SISYPHUS_DESKTOP_DEV_URL is not permitted in a packaged application.",
+    );
+  }
+  session.defaultSession.setPermissionRequestHandler((_webContents, _permission, callback) => {
+    callback(false);
+  });
+  createWindow();
+
+  app.on("second-instance", () => {
+    if (mainWindow === undefined) {
+      createWindow();
+      return;
+    }
+    if (mainWindow.isMinimized()) mainWindow.restore();
+    mainWindow.show();
+    mainWindow.focus();
+  });
+
+  app.on("activate", () => {
+    if (BrowserWindow.getAllWindows().length === 0) {
+      createWindow();
+    }
+  });
+
+  app.on("window-all-closed", () => {
+    if (process.platform !== "darwin") {
+      app.quit();
+    }
+  });
+
+  app.on("before-quit", (event) => {
+    if (localRuns.busy) {
+      event.preventDefault();
+      quitAfterRun();
+      return;
+    }
+    applicationIsQuitting = true;
+    if (workerRestartTimer !== undefined) clearTimeout(workerRestartTimer);
+    managedWorker?.kill();
+    managedWorker = undefined;
+  });
+
+  // The worker can take several seconds to answer. The window and the quit
+  // handler must not wait for it.
+  workerStartupError = "The local worker is starting.";
+  try {
+    await startManagedWorker();
+    workerStartupError = undefined;
+  } catch (error: unknown) {
+    workerStartupError =
+      error instanceof Error ? error.message : "The managed worker could not start.";
+  }
 }
-session.defaultSession.setPermissionRequestHandler((_webContents, _permission, callback) => {
-  callback(false);
-});
-createWindow();
-
-app.on("activate", () => {
-  if (BrowserWindow.getAllWindows().length === 0) {
-    createWindow();
-  }
-});
-
-app.on("window-all-closed", () => {
-  if (process.platform !== "darwin") {
-    app.quit();
-  }
-});
-
-app.on("before-quit", () => {
-  applicationIsQuitting = true;
-  if (workerRestartTimer !== undefined) clearTimeout(workerRestartTimer);
-  managedWorker?.kill();
-  managedWorker = undefined;
-});

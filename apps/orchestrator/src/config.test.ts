@@ -73,3 +73,38 @@ test("enables both local static and CodeBuild execution when AWS is configured",
     resultPrefix: "engineering/results",
   });
 });
+
+test("treats an empty value from an env file as not set", () => {
+  const configuration = parseOrchestratorConfiguration(environment({
+    SISYPHUS_OPENROUTER_API_KEY: "", SISYPHUS_OPENROUTER_MODEL: "", AWS_REGION: "", SISYPHUS_CODEBUILD_PROJECT: "",
+    SISYPHUS_ARTIFACT_BUCKET: "", SISYPHUS_AGENT_CONNECTIONS: " ", SISYPHUS_TARGET_VERIFY: "",
+  }));
+  assert.equal(configuration.openRouter.kind, "disabled");
+  assert.equal(configuration.codebuild, undefined);
+  assert.equal(configuration.agents, undefined);
+});
+
+test("reads agents, roles, models and target commands", () => {
+  const configuration = parseOrchestratorConfiguration(environment({
+    SISYPHUS_AGENT_CONNECTIONS: "opencode, antigravity mine",
+    SISYPHUS_AGENT_CUSTOM_CONNECTIONS: '[{"id":"mine","command":"my-agent","arguments":["{prompt}"]}]',
+    SISYPHUS_AGENT_ROLE_CONNECTIONS: '{"frontend":"antigravity"}',
+    SISYPHUS_AGENT_MODELS: '{"opencode":"provider/model"}',
+    SISYPHUS_AGENT_ARGUMENTS: '{"antigravity":["--effort","high"]}',
+    SISYPHUS_TARGET_REPOSITORY: "/tmp/project",
+    SISYPHUS_TARGET_VERIFY: "npm test ;; npm run lint",
+  }));
+  assert.deepEqual(configuration.agents?.connections.map((connection) => connection.id), ["opencode", "antigravity", "mine"]);
+  assert.deepEqual(configuration.agents?.extraArguments, { antigravity: ["--effort", "high"] });
+  assert.deepEqual(configuration.project?.verify, ["npm test", "npm run lint"]);
+});
+
+test("refuses settings that name an agent which is not connected, and target commands without a target", () => {
+  assert.throws(() => parseOrchestratorConfiguration(environment({
+    SISYPHUS_AGENT_CONNECTIONS: "codex", SISYPHUS_AGENT_ROLE_CONNECTIONS: '{"qa":"opencode"}',
+  })), /opencode is used by a role, model or argument setting/u);
+  assert.throws(() => parseOrchestratorConfiguration(environment({ SISYPHUS_TARGET_VERIFY: "npm test" })), /SISYPHUS_TARGET_REPOSITORY is required/u);
+  assert.throws(() => parseOrchestratorConfiguration(environment({
+    SISYPHUS_AGENT_CONNECTIONS: "codex", SISYPHUS_AGENT_MODELS: "{oops",
+  })), /SISYPHUS_AGENT_MODELS must be valid JSON/u);
+});

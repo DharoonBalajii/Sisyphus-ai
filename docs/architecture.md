@@ -44,6 +44,12 @@ judge decision has 8 seconds. Runtime probing and worker challenges have 1 secon
 each. The hosted judge transport has its own 15-second cleanup deadline, but the
 kernel stops waiting after 8 seconds and treats any later result as advisory.
 
+Deterministic checks run one after another inside the same 8 seconds. The worker
+refuses a policy file whose `timeoutMilliseconds` add up to more than 7,500 ms for one
+check (250 ms less for each further check) and names the checks to shorten. A check
+whose program is missing or cannot start makes the grading `inconclusive`. That is a
+setup problem, so it never counts against an agent or a skill.
+
 ## Skill resolution and attribution
 
 The catalog keeps canonical skill content immutable and stores runtime wrappers
@@ -108,6 +114,15 @@ evidence excerpts by default. A local or signed policy must select
 `redacted-excerpts`, list the permitted sources, and set the maximum character count.
 The projection still excludes native payload objects. The hosted service cannot prove
 the lineage of arbitrary excerpt text without a future device-attestation protocol.
+
+When a signed policy expires and cannot be refreshed, its denials and stricter limits
+stay in force. Everything it allowed, routed, or shared falls back to the local policy
+until the worker receives a current signature.
+
+The worker removes local decisions and evidence after 30 days or above 512 MB, oldest
+first. `retention.maximumAgeDays` and `retention.maximumEvidenceMegabytes` in the policy
+file change these limits. Records that wait for upload, and every event behind a
+quarantined skill, are kept.
 
 Electron starts its bundled worker in `offline-default`, `local-policy`, or
 `cloud-managed` mode. Cloud-managed startup rejects partial identity or trust

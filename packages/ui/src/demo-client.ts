@@ -86,6 +86,7 @@ export function createDemoDataClient(): SisyphusDataClient {
     async getSkillRegistryDetail() { throw new Error("The Skills registry requires a live control plane."); },
     async syncSkillRegistry() { throw new Error("The Skills registry requires a live control plane."); },
     async previewSkillRegistrySync() { throw new Error("The Skills registry requires a live control plane."); },
+    async activateCustomSkill() { throw new Error("The Skills registry requires a live control plane."); },
     async createCustomSkill() { throw new Error("The Skills registry requires a live control plane."); },
     async resolveSkillImprovementProposal() { throw new Error("The Skills registry requires a live control plane."); },
   };

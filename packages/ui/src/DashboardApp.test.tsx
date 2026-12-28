@@ -1,4 +1,4 @@
-import { cleanup, render, screen } from "@testing-library/react";
+import { act, cleanup, render, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
@@ -13,7 +13,16 @@ import type { SisyphusDataClient } from "./data-client.js";
 
 afterEach(() => {
   cleanup();
+  vi.useRealTimers();
 });
+
+function deferred<T>() {
+  let resolve: (value: T) => void = () => undefined;
+  const promise = new Promise<T>((settle) => {
+    resolve = settle;
+  });
+  return { promise, resolve };
+}
 
 const changedAt = "2026-08-30T10:00:00.000Z";
 
@@ -214,8 +223,11 @@ function dataClient(
       unchanged: 0,
       total: 0,
       localEnhancements: 0,
-      sourceRevision: "test",
+      sourceRevision: "c".repeat(64),
     })),
+    activateCustomSkill: vi.fn(async () => {
+      throw new Error("Custom skills are not available in this test client.");
+    }),
     createCustomSkill: vi.fn(async () => {
       throw new Error("Custom skills are not available in this test client.");
     }),
@@ -404,5 +416,137 @@ describe("DashboardApp workspace flow", () => {
     expect(
       screen.getByRole("heading", { name: "What do you want to build today?" }),
     ).toBeInTheDocument();
+  });
+
+  it("ignores a dashboard read that started before an execution change", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    const user = userEvent.setup({ advanceTimers: vi.advanceTimersByTime });
+    const running = dashboard();
+    const slowRead = deferred<DashboardSnapshot>();
+    const client = dataClient(running);
+    vi.mocked(client.getDashboard)
+      .mockResolvedValueOnce(running)
+      .mockReturnValueOnce(slowRead.promise);
+    render(<DashboardApp client={client} hostContext={{ kind: "web" }} />);
+
+    await user.click(screen.getByRole("button", { name: "Automation" }));
+    await screen.findByRole("button", { name: "Stop execution" });
+    await act(() => vi.advanceTimersByTimeAsync(2_000));
+    expect(client.getDashboard).toHaveBeenCalledTimes(2);
+
+    await user.click(screen.getByRole("button", { name: "Stop execution" }));
+    expect(await screen.findByRole("button", { name: "Start execution" })).toBeEnabled();
+    await act(async () => slowRead.resolve(running));
+
+    expect(screen.getByRole("button", { name: "Start execution" })).toBeEnabled();
+  });
+
+  it("reports a completed execution change even when the next refresh fails", async () => {
+    const user = userEvent.setup();
+    const client = dataClient(dashboard());
+    vi.mocked(client.getDashboard)
+      .mockResolvedValueOnce(dashboard())
+      .mockRejectedValue(new Error("Connection refused"));
+    render(<DashboardApp client={client} hostContext={{ kind: "web" }} />);
+
+    await user.click(screen.getByRole("button", { name: "Automation" }));
+    await user.click(await screen.findByRole("button", { name: "Stop execution" }));
+
+    const controls = screen.getByRole("dialog", { name: "Execution controls" });
+    expect(await within(controls).findByText(/^Execution stopped\./u)).toBeInTheDocument();
+    expect(within(controls).queryByText("Connection refused")).not.toBeInTheDocument();
+    expect(within(controls).getByRole("button", { name: "Start execution" })).toBeEnabled();
+  });
+
+  it("shows why a request sent from the Active Agents view was not created", async () => {
+    const user = userEvent.setup();
+    const client = dataClient(dashboard());
+    vi.mocked(client.createEngineeringTask).mockRejectedValue(
+      new Error("The control plane is unavailable."),
+    );
+    render(<DashboardApp client={client} hostContext={{ kind: "web" }} />);
+
+    await user.click(screen.getByRole("button", { name: "Active Agents" }));
+    await user.type(
+      screen.getByRole("textbox", { name: "Task draft" }),
+      "Build a responsive project portal with an accessible dashboard.",
+    );
+    await user.click(screen.getByRole("button", { name: "Submit build request" }));
+
+    expect(await screen.findByRole("alert")).toHaveTextContent(
+      "The control plane is unavailable.",
+    );
+  });
+
+  it("pages through every agent of a large workforce", async () => {
+    const user = userEvent.setup();
+    const operation = engineeringOperation();
+    const [template] = operation.agents;
+    if (template === undefined) throw new Error("Missing test agent.");
+    const agents = Array.from({ length: 9 }, (_, index) => ({
+      ...template,
+      id: `agent-${index + 1}`,
+      role: `specialist ${index + 1}`,
+    }));
+    render(
+      <DashboardApp client={dataClient(dashboard({ ...operation, agents }))} hostContext={{ kind: "web" }} />,
+    );
+
+    await user.click(screen.getByRole("button", { name: "Active Agents" }));
+    expect(await screen.findByText("1 to 7 of 9 agents")).toBeInTheDocument();
+    expect(screen.queryByText("Specialist 9")).not.toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "Next" }));
+
+    expect(screen.getByText("Specialist 9")).toBeInTheDocument();
+    expect(screen.getByText("8 to 9 of 9 agents")).toBeInTheDocument();
+  });
+
+  it("flags rejected and conflicting work in the logs instead of marking it completed", async () => {
+    const user = userEvent.setup();
+    const snapshot = dashboard(engineeringOperation());
+    const [event] = snapshot.engineering.events;
+    if (event === undefined) throw new Error("Missing test event.");
+    snapshot.engineering.events = [
+      { ...event, id: "rejected", type: "PROJECT_REJECTED", summary: "The project was rejected." },
+      { ...event, id: "conflict", type: "INTEGRATION_CONFLICT", summary: "Two branches conflict." },
+      { ...event, id: "passed", type: "BUILD_PASSED", summary: "The build passed." },
+    ];
+    render(<DashboardApp client={dataClient(snapshot)} hostContext={{ kind: "web" }} />);
+
+    await user.click(screen.getByRole("button", { name: "Live Logs" }));
+    await screen.findByText("The build passed.");
+    await user.click(screen.getByRole("button", { name: "Filter" }));
+
+    expect(screen.getByText("The project was rejected.")).toBeInTheDocument();
+    expect(screen.getByText("Two branches conflict.")).toBeInTheDocument();
+    expect(screen.queryByText("The build passed.")).not.toBeInTheDocument();
+  });
+
+  it("does not invent project names for an empty workspace", async () => {
+    const snapshot = dashboard();
+    snapshot.workspace.name = "Acme";
+    render(<DashboardApp client={dataClient(snapshot)} hostContext={{ kind: "web" }} />);
+
+    expect(await screen.findByText("Acme")).toBeInTheDocument();
+    expect(screen.queryByText("Sisyphus Task Force")).not.toBeInTheDocument();
+    expect(screen.queryByText("Spotify Landing Page")).not.toBeInTheDocument();
+  });
+
+  it("says so when sign-out fails and lets the user try again", async () => {
+    const user = userEvent.setup();
+    const onSignOut = vi
+      .fn<() => Promise<void>>()
+      .mockRejectedValueOnce(new Error("Sign-out did not complete."))
+      .mockResolvedValueOnce(undefined);
+    render(
+      <DashboardApp client={dataClient(dashboard())} hostContext={{ kind: "web" }} onSignOut={onSignOut} />,
+    );
+
+    await user.click(screen.getByRole("button", { name: "Sign out" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent("Sign-out did not complete.");
+    await user.click(screen.getByRole("button", { name: "Sign out" }));
+
+    expect(onSignOut).toHaveBeenCalledTimes(2);
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
   });
 });

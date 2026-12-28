@@ -78,20 +78,13 @@ async function main(): Promise<void> {
             adapterInstallationId: configuredInstallationId,
             profile,
           });
-    const response = await runCodexHook(
-      configuredEndpoint === undefined
-        ? {
-            rawEvent,
-            workerToken,
-            installationIdentity,
-          }
-        : {
-            rawEvent,
-            workerToken,
-            workerEndpoint: configuredEndpoint,
-            installationIdentity,
-          },
-    );
+    const response = await runCodexHook({
+      rawEvent,
+      workerToken,
+      installationIdentity,
+      startedAt: new Date(performance.timeOrigin),
+      ...(configuredEndpoint === undefined ? {} : { workerEndpoint: configuredEndpoint }),
+    });
     writeResponse(response);
   } catch {
     writeResponse(codexFailOpenResponse());

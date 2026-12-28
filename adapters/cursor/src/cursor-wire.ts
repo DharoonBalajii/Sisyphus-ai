@@ -68,6 +68,17 @@ export const CursorPostToolUseSchema = z.object({
   duration: z.number().nonnegative(),
 });
 
+// Cursor reports a failed, timed out, or denied tool through this event instead of postToolUse.
+export const CursorPostToolUseFailureSchema = z.object({
+  ...commonHookFields,
+  hook_event_name: z.literal("postToolUseFailure"),
+  tool_name: z.string().trim().min(1),
+  tool_input: JsonObjectSchema,
+  tool_use_id: z.string().trim().min(1),
+  cwd: z.string().trim().min(1),
+  error_message: z.string(),
+});
+
 export const CursorStopSchema = z.object({
   ...commonHookFields,
   hook_event_name: z.literal("stop"),
@@ -95,6 +106,7 @@ export const CursorHookEventSchema = z.discriminatedUnion("hook_event_name", [
   CursorBeforeSubmitPromptSchema,
   CursorPreToolUseSchema,
   CursorPostToolUseSchema,
+  CursorPostToolUseFailureSchema,
   CursorStopSchema,
   CursorSubagentStopSchema,
 ]);
@@ -228,6 +240,7 @@ function eventDiscriminator(event: CursorHookEvent): unknown {
       return { prompt: event.prompt };
     case "preToolUse":
     case "postToolUse":
+    case "postToolUseFailure":
       return { toolUseId: event.tool_use_id };
     case "stop":
       return { loopCount: event.loop_count, status: event.status };
@@ -318,6 +331,14 @@ export function normalizeCursorEvent(
           summary: summaryOf(event.tool_output),
         },
       };
+    case "postToolUseFailure":
+      return {
+        kind: "tool-result",
+        ...base,
+        toolCallId: createToolCallId(event.tool_use_id),
+        toolName: event.tool_name,
+        outcome: { kind: "failed", summary: summaryOf(event.error_message) },
+      };
     case "stop":
       return {
         kind: "root-stop",
@@ -330,7 +351,8 @@ export function normalizeCursorEvent(
       return {
         kind: "subagent-stop",
         ...base,
-        output: event.summary,
+        // An aborted or failed run has no result to grade, only a partial summary.
+        output: event.status === "completed" ? event.summary : "",
         attribution: { kind: "none" },
         tokenUsage: { kind: "unavailable" },
       };

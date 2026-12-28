@@ -31,6 +31,7 @@ import {
 } from "@sisyphus/domain";
 
 import {
+  InMemorySupervisionStore,
   createInMemoryKernel,
   evaluateQuarantineWindow,
   type DeterministicEvaluator,
@@ -454,6 +455,31 @@ describe("supervision kernel", () => {
     expect(promptDecision.resolution.kind).toBe("none");
   });
 
+  it("reports one quarantine when earlier work finishes after it", async () => {
+    let result: DeterministicCheckResult = { kind: "fail", checkId: "check", findings: [finding] };
+    const kernel = createInMemoryKernel({
+      deterministicEvaluators: [{ id: "check", evaluate: async () => result }],
+    });
+    const sanctions: string[] = [];
+    for (let run = 1; run <= 6; run += 1) {
+      if (run === 6) result = { kind: "pass", checkId: "check" };
+      const decision = await kernel.supervise(
+        {
+          ...stop({ event: `late-${run}`, work: `late-work-${run}` }),
+          occurredAt: createTimestamp(`2026-08-29T10:0${run}:00.000Z`),
+        },
+        constraint("policy-version-1", { retryLimit: 0 }),
+      );
+      sanctions.push(decision.sanction.kind);
+    }
+
+    expect(sanctions.slice(-2)).toEqual(["quarantined", "recorded"]);
+    expect(await kernel.getSkillStanding(createSkillVersionId("skill-1"))).toMatchObject({
+      disposition: "quarantined",
+      quarantinedAt: "2026-08-29T10:05:00.000Z",
+    });
+  });
+
   it("restores quarantine to probation without deleting history", async () => {
     const kernel = createInMemoryKernel({
       deterministicEvaluators: [
@@ -588,6 +614,42 @@ describe("supervision kernel", () => {
     expect(decision.sanction).toEqual({ kind: "not-applicable" });
   });
 
+  it("shares one deadline between deterministic checks and the judge", async () => {
+    let checkSignal: AbortSignal | undefined;
+    const judge = { evaluate: () => new Promise<JudgeResult>(() => undefined) };
+    const slowCheck: DeterministicEvaluator = {
+      id: "check",
+      evaluate: () =>
+        new Promise((resolve) => setTimeout(() => resolve({ kind: "pass", checkId: "check" }), 400)),
+    };
+    const stuckCheck: DeterministicEvaluator = {
+      id: "check",
+      evaluate: ({ signal }) => {
+        checkSignal = signal;
+        return new Promise(() => undefined);
+      },
+    };
+
+    const startedAt = performance.now();
+    const judged = await createInMemoryKernel({
+      deterministicEvaluators: [slowCheck],
+      judge,
+      judgeTimeoutMs: 500,
+    }).supervise(stop({ event: "slow-check" }), constraint());
+    expect(performance.now() - startedAt).toBeLessThan(800);
+    expect(judged.evaluation).toMatchObject({
+      kind: "inconclusive",
+      reason: "judge exceeded 500ms deadline",
+    });
+
+    const stuck = await createInMemoryKernel({
+      deterministicEvaluators: [stuckCheck],
+      judgeTimeoutMs: 20,
+    }).supervise(stop({ event: "stuck-check" }), constraint());
+    expect(stuck).toMatchObject({ action: "allow", evaluation: { kind: "inconclusive" } });
+    expect(checkSignal?.aborted).toBe(true);
+  });
+
   it("persists a judge result that arrives after the enforcement deadline as advisory", async () => {
     let resolveJudge: ((value: JudgeResult) => void) | undefined;
     const advisories: unknown[] = [];
@@ -626,6 +688,30 @@ describe("supervision kernel", () => {
         advisory: { kind: "fail", score: 0.1, findings: [finding] },
       }),
     ]);
+  });
+});
+
+describe("in-memory store", () => {
+  it("undoes every write of a transaction that throws", async () => {
+    const store = new InMemorySupervisionStore();
+    const workItemId = createWorkItemId("work-1");
+    const retryBudgetId = createRetryBudgetId("budget-1");
+    await store.transaction((transaction) =>
+      transaction.putRetryBudget(retryBudgetId, { retryDirectives: 1 }),
+    );
+
+    await expect(
+      store.transaction((transaction) => {
+        transaction.putRetryBudget(retryBudgetId, { retryDirectives: 2 });
+        transaction.putWorkItem(workItemId, { finalEventId: createEventId("event-1") });
+        throw new Error("commit failed");
+      }),
+    ).rejects.toThrow("commit failed");
+
+    await store.transaction((transaction) => {
+      expect(transaction.getRetryBudget(retryBudgetId)).toEqual({ retryDirectives: 1 });
+      expect(transaction.getWorkItem(workItemId)).toEqual({});
+    });
   });
 });
 

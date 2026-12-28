@@ -163,6 +163,34 @@ function projectedRun(input: {
   };
 }
 
+// Rates are folded in one run at a time. Rounding them to one decimal at every step
+// swallows any change below 0.05, so a rate would stop moving after a few dozen runs.
+function storedRate(value: number): number {
+  return Math.round(value * 10_000) / 10_000;
+}
+
+function displayedRate(value: number): number {
+  return Math.round(value * 10) / 10;
+}
+
+/** The projection keeps precise rates; readers get them with one decimal. */
+export function roundDashboardRates(snapshot: DashboardSnapshot): DashboardSnapshot {
+  return {
+    ...snapshot,
+    agents: snapshot.agents.map((agent) => ({
+      ...agent,
+      passRate: displayedRate(agent.passRate),
+      retryRecoveryRate: displayedRate(agent.retryRecoveryRate),
+      averageScore: displayedRate(agent.averageScore),
+    })),
+    skills: snapshot.skills.map((skill) => ({
+      ...skill,
+      passRate: displayedRate(skill.passRate),
+      verifiedAttributionRate: displayedRate(skill.verifiedAttributionRate),
+    })),
+  };
+}
+
 function weightedRate(input: {
   previousRate: number;
   previousSamples: number;
@@ -170,7 +198,7 @@ function weightedRate(input: {
 }): number {
   const numerator =
     input.previousRate * input.previousSamples + (input.passed ? 100 : 0);
-  return Math.round((numerator / (input.previousSamples + 1)) * 10) / 10;
+  return storedRate(numerator / (input.previousSamples + 1));
 }
 
 function removeWeightedRate(input: {
@@ -189,7 +217,7 @@ function removeWeightedRate(input: {
       input.previousRate * input.previousSamples - (input.passed ? 100 : 0),
     ),
   );
-  return Math.round((numerator / nextSamples) * 10) / 10;
+  return storedRate(numerator / nextSamples);
 }
 
 function projectAgent(
@@ -241,10 +269,10 @@ function projectAgent(
       ? existing.averageScore
       : nextScoredRuns === 0
         ? 0
-        : Math.round(
-            ((existing.averageScore * existing.scoredRuns + score) /
-              nextScoredRuns) * 10,
-          ) / 10;
+        : storedRate(
+            (existing.averageScore * existing.scoredRuns + score) /
+              nextScoredRuns,
+          );
   const updated: AgentSummary = {
     ...existing,
     runs: nextRuns,
@@ -299,11 +327,10 @@ function removeAgentSample(
             100,
             Math.max(
               0,
-              Math.round(
-                ((existing.averageScore * existing.scoredRuns - run.score) /
-                  nextScoredRuns) *
-                  10,
-              ) / 10,
+              storedRate(
+                (existing.averageScore * existing.scoredRuns - run.score) /
+                  nextScoredRuns,
+              ),
             ),
           );
   const updated: AgentSummary = {
@@ -341,9 +368,11 @@ function versionFromSkillId(skillVersionId: string): string {
   return separator < 0 ? "unknown" : skillVersionId.slice(separator + 1);
 }
 
+/** `known` also holds a summary that was removed because its only run is being replaced. */
 function projectSkill(
   skills: SkillSummary[],
   record: CompletionCloudRecord,
+  known: readonly SkillSummary[] = skills,
 ): SkillSummary[] {
   if (record.attribution.kind === "none") {
     return skills;
@@ -357,13 +386,15 @@ function projectSkill(
   const result = evaluationResult(record.evaluation);
   const conclusive = result !== "inconclusive";
   if (existing === undefined) {
+    // A sanction covers the skill version in every runtime, so a new row inherits it.
+    const sanctioned = known.find((skill) => skill.skillVersionId === skillVersionId);
     return [
       {
         skillVersionId,
         name: skillVersionId,
         version: versionFromSkillId(skillVersionId),
         runtime: record.runtime,
-        disposition: "active",
+        disposition: sanctioned?.disposition ?? "active",
         verifiedAttributionRate: verified ? 100 : 0,
         runs: 1,
         verifiedRuns: verified ? 1 : 0,
@@ -371,7 +402,7 @@ function projectSkill(
         passRate: conclusive && result === "pass" ? 100 : 0,
         terminalFailures:
           verified && result === "terminal-failure" ? 1 : 0,
-        lastChangedAt: record.occurredAt,
+        lastChangedAt: sanctioned?.lastChangedAt ?? record.occurredAt,
       },
       ...skills,
     ];
@@ -1000,7 +1031,7 @@ function projectCompletion(input: {
         candidate.id === run.id ? run : candidate,
       ),
       agents: projectAgent(agentsWithoutPriorAttempt, record),
-      skills: projectSkill(skillsWithoutPriorAttempt, record),
+      skills: projectSkill(skillsWithoutPriorAttempt, record, projected.skills),
       audit: [
         ...retryAudit(input),
         {

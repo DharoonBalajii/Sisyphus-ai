@@ -24,19 +24,43 @@ export function deriveProductContract(request: string): ProductContract | undefi
   };
 }
 
-export function isReviewRole(role: string): boolean {
-  const normalizedRole = role.trim().toLowerCase();
-  if (/(?:qa|quality|review|test|security)/iu.test(normalizedRole)) return true;
-  if (isDesignAssuranceRole(normalizedRole)) return true;
-  if (isImplementationRole(normalizedRole)) return false;
-  return /(?:architect|product|requirements|research|design|accessibility|performance|documentation)/iu.test(
-    normalizedRole,
-  );
+type ImplementationDomain =
+  | "full-stack"
+  | "authentication"
+  | "database"
+  | "frontend"
+  | "backend"
+  | "devops";
+
+/**
+ * Roles are matched on whole words. Substring matching misread "builder" as a UI role
+ * and "testimonials" as a test role, which silently changed what an agent may do.
+ */
+function roleWords(role: string): readonly string[] {
+  return role
+    .trim()
+    .toLowerCase()
+    .replaceAll(/\bfront[ -]end\b/gu, "frontend")
+    .replaceAll(/\bback[ -]end\b/gu, "backend")
+    .replaceAll(/\bfull[ -]?stack\b/gu, "fullstack")
+    .split(/[^a-z0-9]+/u)
+    .filter((word) => word.length > 0);
 }
 
-function isDesignAssuranceRole(role: string): boolean {
-  if (/\b(?:engineer|developer|implementer|builder)\b/iu.test(role)) return false;
-  return /\b(?:ui|ux|visual|product|frontend)?\s*(?:design|designer)\b/iu.test(role);
+const assuranceWord = /^(?:qa|quality|review(?:s|er|ers|ing)?|test(?:s|er|ers|ing)?|security|audit(?:s|or|ors|ing)?)$/u;
+const advisoryWord = /^(?:architect(?:s|ure)?|product|requirements?|research(?:er|ers)?|design(?:er|ers)?|accessibility|performance|documentation)$/u;
+
+export function isReviewRole(role: string): boolean {
+  const words = roleWords(role);
+  if (words.some((word) => assuranceWord.test(word))) return true;
+  if (isDesignAssuranceRole(words)) return true;
+  if (implementationDomainOf(role) !== undefined) return false;
+  return words.some((word) => advisoryWord.test(word));
+}
+
+function isDesignAssuranceRole(words: readonly string[]): boolean {
+  if (words.some((word) => /^(?:engineer|developer|implementer|builder)$/u.test(word))) return false;
+  return words.some((word) => /^design(?:er|ers)?$/u.test(word));
 }
 
 export function assignmentPhase(role: string): "build" | "review" {
@@ -49,10 +73,9 @@ export function validateWorkforceShape(
   const implementationRoles = requirements
     .map((requirement) => requirement.specialistRole.trim().toLowerCase())
     .filter((role) => !isReviewRole(role));
-  const hasFullstack = implementationRoles.some((role) => /full[ -]?stack/iu.test(role));
-  const hasSpecialistBuilder = implementationRoles.some(
-    (role) => !/full[ -]?stack/iu.test(role),
-  );
+  const isFullstack = (role: string): boolean => implementationDomainOf(role) === "full-stack";
+  const hasFullstack = implementationRoles.some(isFullstack);
+  const hasSpecialistBuilder = implementationRoles.some((role) => !isFullstack(role));
   if (hasFullstack && hasSpecialistBuilder) {
     throw new WorkforceShapeError(
       "The workforce plan cannot assign a full-stack owner alongside other implementation owners. Choose one ownership strategy.",
@@ -60,7 +83,7 @@ export function validateWorkforceShape(
   }
   const assignedDomains = new Set<string>();
   for (const role of implementationRoles) {
-    const domain = implementationDomain(role);
+    const domain = implementationDomainOf(role) ?? role;
     if (assignedDomains.has(domain)) {
       throw new WorkforceShapeError(
         `The workforce plan assigned more than one ${domain} implementation owner. Combine that domain into one isolated work package.`,
@@ -70,55 +93,132 @@ export function validateWorkforceShape(
   }
 }
 
-function implementationDomain(role: string): string {
-  if (/full[ -]?stack/iu.test(role)) return "full-stack";
-  if (/(?:authentication|\bauth\b)/iu.test(role)) return "authentication";
-  if (/database|data/iu.test(role)) return "database";
-  if (/frontend|ui|ux|visual/iu.test(role)) return "frontend";
-  if (/backend|api|server/iu.test(role)) return "backend";
-  if (/devops|cloud|infrastructure|deploy/iu.test(role)) return "devops";
-  return role;
+/** Every role resolves to one domain, so a combined title never inherits two conflicting path rules. */
+function implementationDomainOf(role: string): ImplementationDomain | undefined {
+  const words = roleWords(role);
+  const has = (pattern: RegExp): boolean => words.some((word) => pattern.test(word));
+  if (has(/^fullstack$/u)) return "full-stack";
+  if (has(/^auth(?:entication|orization)?$/u)) return "authentication";
+  if (has(/^(?:database|databases|db|data)$/u)) return "database";
+  if (has(/^(?:frontend|ui|ux|visual)$/u)) return "frontend";
+  if (has(/^(?:backend|api|apis|server)$/u)) return "backend";
+  if (has(/^(?:devops|cloud|infra|infrastructure|deploy|deployment)$/u)) return "devops";
+  return undefined;
 }
 
-function isImplementationRole(role: string): boolean {
-  return /(?:full[ -]?stack|frontend|\bui\b|\bux\b|visual|authentication|\bauth\b|backend|api|server|database|data|devops|cloud|infrastructure|deploy)/iu.test(
-    role,
-  );
+/**
+ * Checks that dependencies name earlier work that can actually finish: known build
+ * requirements, no self reference, and no cycle.
+ */
+export function validateDependencies(
+  requirements: readonly {
+    readonly id: string;
+    readonly specialistRole: string;
+    readonly dependsOn?: readonly string[] | undefined;
+  }[],
+): void {
+  const byId = new Map(requirements.map((requirement) => [requirement.id, requirement]));
+  if (byId.size !== requirements.length) {
+    throw new WorkforceShapeError("The workforce plan used the same requirement identifier twice.");
+  }
+  for (const requirement of requirements) {
+    if (isReviewRole(requirement.specialistRole)) continue;
+    for (const dependency of requirement.dependsOn ?? []) {
+      const target = byId.get(dependency);
+      if (target === undefined || dependency === requirement.id) {
+        throw new WorkforceShapeError(`${requirement.id} depends on ${dependency}, which is not another requirement in the plan.`);
+      }
+      if (isReviewRole(target.specialistRole)) {
+        throw new WorkforceShapeError(`${requirement.id} depends on the review requirement ${dependency}. Reviews run after every implementation.`);
+      }
+    }
+  }
+  const finished = new Set<string>();
+  const visiting = new Set<string>();
+  const visit = (id: string): void => {
+    if (finished.has(id)) return;
+    if (visiting.has(id)) throw new WorkforceShapeError(`The workforce plan has a dependency cycle through ${id}.`);
+    visiting.add(id);
+    const requirement = byId.get(id);
+    if (requirement !== undefined && !isReviewRole(requirement.specialistRole)) {
+      for (const dependency of requirement.dependsOn ?? []) visit(dependency);
+    }
+    visiting.delete(id);
+    finished.add(id);
+  };
+  for (const id of byId.keys()) visit(id);
 }
 
 export function ownershipGuidance(role: string): string {
-  const normalizedRole = role.trim().toLowerCase();
-  if (isReviewRole(normalizedRole)) {
+  if (isReviewRole(role)) {
     return "You are evidence-only. You may write only one report inside reviews/ and must not edit application code.";
   }
-  if (/frontend|ui|ux|visual/iu.test(normalizedRole)) {
-    return "You own user-facing files such as index.html, styles.css, script.js, src/components/**, and src/app/**. Do not modify api/, server/, database/, backend/, infrastructure, or deployment files.";
+  switch (implementationDomainOf(role)) {
+    case "frontend":
+      return "You own user-facing files such as index.html, styles.css, script.js, src/components/**, and src/app/**. Do not modify api/, server/, database/, backend/, infrastructure, or deployment files.";
+    case "authentication":
+      return "You own only auth/**, lib/auth/**, and tests/auth/**. Do not modify frontend, API, database, infrastructure, or deployment files.";
+    case "database":
+      return "You own only database/**, db/**, prisma/**, migrations/**, and tests/database/**. Do not modify frontend, API, authentication, infrastructure, or deployment files.";
+    case "backend":
+      return "You own only api/**, server/**, backend/**, lib/server/**, tests/api/**, package.json, and .env.example. Do not modify frontend, authentication, database, infrastructure, or deployment files.";
+    case "devops":
+      return "You own only infra/**, deploy/**, .github/**, and docker/**. Do not modify application source, authentication, API, database, or frontend files.";
+    case "full-stack":
+    case undefined:
+      return "Modify only files needed for your owned work package. Do not modify a file owned by another specialist.";
   }
-  if (/authentication|\bauth\b/iu.test(normalizedRole)) {
-    return "You own only auth/**, lib/auth/**, and tests/auth/**. Do not modify frontend, API, database, infrastructure, or deployment files.";
-  }
-  if (/database|data/iu.test(normalizedRole)) {
-    return "You own only database/**, db/**, prisma/**, migrations/**, and tests/database/**. Do not modify frontend, API, authentication, infrastructure, or deployment files.";
-  }
-  if (/backend|api|server/iu.test(normalizedRole)) {
-    return "You own only api/**, server/**, backend/**, lib/server/**, and tests/api/**. Do not modify frontend, authentication, database, infrastructure, or deployment files.";
-  }
-  if (/devops|cloud|infrastructure|deploy/iu.test(normalizedRole)) {
-    return "You own only infra/**, deploy/**, .github/**, and docker/**. Do not modify application source, authentication, API, database, or frontend files.";
-  }
-  return "Modify only files needed for your owned work package. Do not modify a file owned by another specialist.";
 }
+
+const ownedPaths: Readonly<
+  Partial<Record<ImplementationDomain, { readonly allowed: RegExp; readonly message: string }>>
+> = {
+  authentication: {
+    allowed: /^(?:auth|lib\/auth|tests\/auth)(?:\/|$)/iu,
+    message: "The authentication assignment attempted to modify a path owned by another specialist.",
+  },
+  database: {
+    allowed: /^(?:database|db|prisma|migrations|tests\/database)(?:\/|$)/iu,
+    message: "The database assignment attempted to modify a path owned by another specialist.",
+  },
+  backend: {
+    allowed: /^(?:api|server|backend|lib\/server|tests\/api)(?:\/|$)|^(?:package\.json|\.env\.example)$/iu,
+    message: "The backend assignment attempted to modify a frontend-owned or shared path.",
+  },
+  devops: {
+    allowed: /^(?:infra|deploy|\.github|docker)(?:\/|$)/iu,
+    message: "The infrastructure assignment attempted to modify application-owned files.",
+  },
+};
+
+/**
+ * Coding-agent CLIs read hooks, MCP servers and permissions from these files. An agent that
+ * could change them would decide what the next agent, or the operator's own one, executes.
+ */
+const agentToolSettings =
+  /(?:^|\/)(?:\.claude\/(?:settings[^/]*\.json|hooks\/.+)|\.mcp\.json|\.(?:codex|gemini|qwen|opencode|cursor|antigravity|grok)\/(?!rules\/|skills\/).+|opencode\.jsonc?|\.aider\.conf\.ya?ml|\.github\/(?:hooks|copilot)\/.+)$/iu;
 
 export function validateProposalPolicy(input: {
   readonly role: string;
   readonly proposal: AgentPatchProposal;
   readonly productContract: ProductContract | undefined;
+  /** "existing" repositories have their own layout, so the generated-project folder rules do not apply. */
+  readonly project?: "generated" | "existing";
+  /** Every path the agent touched. The proposal itself leaves out binary and very large files. */
+  readonly changedPaths?: readonly string[];
 }): readonly string[] {
   const errors: string[] = [];
-  const paths = input.proposal.files.map((file) => file.path.replaceAll("\\", "/"));
-  const role = input.role.trim().toLowerCase();
+  const paths = [
+    ...input.proposal.files.map((file) => file.path),
+    ...(input.proposal.deletedPaths ?? []),
+    ...(input.changedPaths ?? []),
+  ].map((path) => path.replaceAll("\\", "/"));
+  const toolSettings = paths.find((path) => agentToolSettings.test(path));
+  if (toolSettings !== undefined) {
+    errors.push(`${toolSettings} holds settings of an agent tool, which can start commands on this machine. Only the operator may change it.`);
+  }
 
-  if (isReviewRole(role)) {
+  if (isReviewRole(input.role)) {
     if (paths.some((path) => !path.startsWith("reviews/"))) {
       errors.push("Review and QA specialists may write evidence reports only under reviews/.");
     }
@@ -127,45 +227,18 @@ export function validateProposalPolicy(input: {
     }
     return errors;
   }
+  if (input.project === "existing") return errors;
 
-  if (/frontend|ui|ux|visual/iu.test(role)) {
-    if (paths.some((path) => /^(?:api|server|database|backend|infra|deploy)(?:\/|$)/iu.test(path))) {
-      errors.push("The frontend assignment attempted to modify a backend-owned path.");
-    }
+  const domain = implementationDomainOf(input.role);
+  if (domain === "frontend" && paths.some((path) => /^(?:api|server|database|backend|infra|deploy)(?:\/|$)/iu.test(path))) {
+    errors.push("The frontend assignment attempted to modify a backend-owned path.");
   }
+  const owned = domain === undefined ? undefined : ownedPaths[domain];
+  if (owned !== undefined && paths.some((path) => !owned.allowed.test(path))) errors.push(owned.message);
 
-  if (/authentication|\bauth\b/iu.test(role)) {
-    const allowed = /^(?:auth|lib\/auth|tests\/auth)(?:\/|$)/iu;
-    if (paths.some((path) => !allowed.test(path))) {
-      errors.push("The authentication assignment attempted to modify a path owned by another specialist.");
-    }
-  }
-
-  if (/database|data/iu.test(role)) {
-    const allowed = /^(?:database|db|prisma|migrations|tests\/database)(?:\/|$)/iu;
-    if (paths.some((path) => !allowed.test(path))) {
-      errors.push("The database assignment attempted to modify a path owned by another specialist.");
-    }
-  }
-
-  if (/backend|api|server/iu.test(role)) {
-    const allowed = /^(?:api|server|backend|lib\/server|tests\/api)(?:\/|$)|^(?:package\.json|\.env\.example)$/iu;
-    if (paths.some((path) => !allowed.test(path))) {
-      errors.push("The backend assignment attempted to modify a frontend-owned or shared path.");
-    }
-  }
-
-  if (/devops|cloud|infrastructure|deploy/iu.test(role)) {
-    const allowed = /^(?:infra|deploy|\.github|docker)(?:\/|$)/iu;
-    if (paths.some((path) => !allowed.test(path))) {
-      errors.push("The infrastructure assignment attempted to modify application-owned files.");
-    }
-  }
-
-  if (input.productContract !== undefined && /frontend|ui|ux|visual|full[ -]?stack/iu.test(role)) {
+  if (input.productContract !== undefined && (domain === "frontend" || domain === "full-stack")) {
     errors.push(...validateProductContract(input.proposal, input.productContract));
   }
-
   return errors;
 }
 

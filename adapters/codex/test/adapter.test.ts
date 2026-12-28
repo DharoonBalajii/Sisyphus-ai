@@ -167,6 +167,19 @@ describe("Codex decision rendering", () => {
     });
   });
 
+  it("leaves an allowed tool call to the runtime's own permission prompt", () => {
+    const event = adapter().parseEvent(loadFixture("pre-tool-use.json"));
+    if (event.kind !== "tool-request") throw new Error("expected tool request fixture");
+    const decision: DecisionFor<ToolRequestObservation> = {
+      kind: "tool-request-decision",
+      eventId: event.eventId,
+      enforcement: { kind: "enforced" },
+      action: "allow",
+    };
+
+    expect(adapter().renderDecision(event, decision)).toEqual({});
+  });
+
   it("does not bypass native permissions for an observation-only denial", () => {
     const event = adapter().parseEvent(loadFixture("pre-tool-use.json"));
     if (event.kind !== "tool-request") throw new Error("expected tool request fixture");

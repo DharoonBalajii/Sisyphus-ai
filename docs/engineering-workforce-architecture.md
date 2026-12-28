@@ -9,8 +9,15 @@ already-running coding runtime; they do not hire agents, manage source
 workspaces, or run generated projects.
 
 The engineering workforce is therefore a separate bounded context. It must not
-reuse the loopback worker's local command evaluator, because generated project
-code must never run on the desktop host.
+reuse the loopback worker's local command evaluator, because the code of a newly
+generated project must never run on the desktop host.
+
+Work on the operator's own repository is different. The operator names the
+repository and the check commands, exactly as they would run them by hand. The
+orchestrator runs only those commands, in a separate clone, without its own
+credentials in the environment. The code under test was written by agents, so
+this mode is for repositories the operator trusts, on their own account. It is
+not a sandbox.
 
 ## Decision
 
@@ -84,15 +91,49 @@ discovers a healthy port, requires an automated test script, runs available
 integration/E2E/static/security checks, collects stdout/stderr/exit codes and
 timings, and tears the server down.
 
+## Agents, checkouts, and repair
+
+An agent is anything that implements `SpecialistClient`: a hosted model behind
+OpenRouter, or a coding-agent CLI described by an `AgentConnection`. Every
+agent goes through the same ownership rules, merge, review, safety gate, and
+checks.
+
+- A CLI agent edits a private clone that has no remote. The orchestrator
+  restores that clone's Git settings, and removes those of its submodules,
+  before it runs Git there. It rejects symbolic links, nested repositories, and
+  changes to agent-tool settings. Files from a hosted model are never written
+  through a symbolic link.
+- Requirements form a dependency graph. A requirement starts from the merged
+  work of the ones it depends on, and merges one at a time.
+- A conflict in which both sides only added lines keeps both, provided that the
+  operator's checks run on the result. Lock files, overlapping lines, files
+  that are not UTF-8, JSON with the same key twice, and anything that changed or
+  removed a line go back to an agent.
+- A provider outage or a missing sign-in never uses up an attempt. A CLI that
+  crashes does, but neither counts against a skill. Only what the CLI itself
+  reports decides which of them it was, never what the agent wrote.
+- While a CLI's provider is overloaded, the others go first for a minute. One
+  that is missing or signed out is left alone for ten minutes.
+- A failed check goes to every agent whose files its output names. If it names
+  nobody for certain, up to three agents are asked in turn, latest merge first,
+  and each may answer that its work is not the cause. Only evidence that names a
+  file can lower a skill's score.
+- A task is approved only if the checks pass and every review is settled. An
+  open finding or a missing review leaves it blocked, with its work delivered.
+- The token limit is checked before an agent starts. Failed attempts count
+  too, and finished work is kept. A run that is stopped by a time limit reports
+  no tokens, so it cannot be counted.
+- If a requirement cannot be finished, the orchestrator takes its merges and
+  those of its dependents out again and runs the checks on the rest. The part
+  that passes is delivered under a name that marks it as incomplete.
+
 ## Current prototype boundaries
 
-The design reserves persistent task history, atomic leases with heartbeats,
-test-to-requirement attribution, post-sandbox targeted retry/reassignment,
-independent hidden tests, and infrastructure-as-code verification of the
-CodeBuild project for the next implementation wave. The current engineering
-task store is intentionally in memory and therefore suitable only for a local
-single-process demo; it cannot make production durability or multi-instance
-claims. Those gaps are visible work, not simulated behavior.
+The control plane keeps engineering tasks in a snapshot file with leases that
+are renewed by heartbeats and end after three lost workers. One API process owns
+that file, so this is durable but not multi-instance. Independent hidden tests
+and infrastructure-as-code verification of the CodeBuild project are still open.
+Those gaps are visible work, not simulated behavior.
 
 No task is marked approved until the actual sandbox result passes. If required
 fresh provider or AWS configuration is absent, the task is visibly blocked;

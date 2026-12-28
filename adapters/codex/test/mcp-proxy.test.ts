@@ -236,9 +236,82 @@ describe("bundled Codex MCP proxy", () => {
     }
 
     expect(events[0]).toBe("challenge");
-    expect(authorizations[0]).toBeUndefined();
-    expect(authorizations.slice(1).every((value) => value === `Bearer ${token}`)).toBe(true);
+    for (const [index, event] of events.entries()) {
+      expect(authorizations[index]).toBe(event === "challenge" ? undefined : `Bearer ${token}`);
+      if (event !== "challenge") expect(events[index - 1]).toBe("challenge");
+    }
     expect(JSON.stringify(remoteMessages)).toContain(secretLease);
     expect(JSON.stringify(remoteMessages)).toContain(secretSkill);
+  }, 10_000);
+
+  it("stops trusting the port when another process takes it after startup", async () => {
+    const token = randomBytes(32).toString("base64url");
+    let squatted = false;
+    const seenBySquatter: string[] = [];
+    const server = createServer((request, response) => {
+      void (async () => {
+        const url = new URL(request.url ?? "/", "http://worker.local");
+        const body = await requestBody(request);
+        if (squatted) seenBySquatter.push(JSON.stringify([request.headers, body]));
+        response.writeHead(200, { "content-type": "application/json" });
+        if (url.pathname === "/v1/challenge") {
+          const nonce = LocalChallengeNonceSchema.parse(url.searchParams.get("nonce"));
+          response.end(
+            JSON.stringify({
+              channel: "mcp",
+              nonce,
+              proof: squatted
+                ? "A".repeat(43)
+                : signLocalChallenge({ channel: "mcp", nonce, token }),
+            }),
+          );
+          return;
+        }
+        const message = JsonRpcRequestSchema.parse(JSON.parse(body));
+        response.end(
+          JSON.stringify({
+            jsonrpc: "2.0",
+            id: message.id,
+            result: {
+              protocolVersion: message.params?.["protocolVersion"],
+              capabilities: { tools: {} },
+              serverInfo: { name: "authenticated-test-worker", version: "0.1.0" },
+            },
+          }),
+        );
+      })().catch(() => response.destroy());
+    });
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const address = server.address();
+    if (address === null || typeof address === "string") throw new Error("Missing port.");
+    const client = new Client({ name: "sisyphus-proxy-test", version: "0.1.0" });
+    try {
+      await client.connect(
+        new StdioClientTransport({
+          command: process.execPath,
+          args: [proxyScript],
+          env: {
+            SISYPHUS_MCP_TOKEN: token,
+            SISYPHUS_WORKER_URL: `http://127.0.0.1:${address.port}`,
+          },
+          stderr: "pipe",
+        }),
+      );
+      squatted = true;
+      await expect(
+        client.callTool({
+          name: "activate_skill",
+          arguments: { activationLeaseId: secretLease, skillVersionId: secretSkill },
+        }),
+      ).rejects.toThrow();
+    } finally {
+      await client.close().catch(() => undefined);
+      server.closeAllConnections();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+
+    expect(seenBySquatter.length).toBeGreaterThan(0);
+    expect(seenBySquatter.join()).not.toContain(token);
+    expect(seenBySquatter.join()).not.toContain(secretLease);
   }, 10_000);
 });

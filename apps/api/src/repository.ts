@@ -448,11 +448,25 @@ export class InMemoryControlPlaneRepository implements ControlPlaneRepository {
     }
 
     const now = new Date().toISOString();
-    const restoredSkill: DashboardSnapshot["skills"][number] = {
-      ...skill,
-      disposition: "probation",
-      lastChangedAt: now,
-    };
+    const previousRevision = tenant.dispositionTransitions.at(-1)?.revision ?? 0;
+    const transition = SkillDispositionTransitionSchema.parse({
+      kind: "restoration",
+      skillVersionId: skill.skillVersionId,
+      reason: input.reason,
+      actor: input.actor,
+      occurredAt: now,
+      revision: previousRevision + 1,
+    });
+    const transitioned = applyDispositionTransition({
+      snapshot: tenant.snapshot,
+      transition,
+    });
+    const restoredSkill = transitioned.skills.find(
+      (candidate) => candidate.skillVersionId === skill.skillVersionId,
+    );
+    if (restoredSkill === undefined) {
+      throw new Error("The restored skill disappeared from the projection.");
+    }
     const demoAudit = createRestoredAuditEvent({
       skillName: skill.name,
       runtime: skill.runtime,
@@ -465,24 +479,10 @@ export class InMemoryControlPlaneRepository implements ControlPlaneRepository {
       actor: input.actor,
     };
     tenant.snapshot = {
-      ...tenant.snapshot,
-      generatedAt: now,
-      skills: tenant.snapshot.skills.map((candidate) =>
-        candidate.skillVersionId === skill.skillVersionId ? restoredSkill : candidate,
-      ),
-      audit: [auditEvent, ...tenant.snapshot.audit],
+      ...transitioned,
+      audit: [auditEvent, ...transitioned.audit],
     };
-    const previousRevision = tenant.dispositionTransitions.at(-1)?.revision ?? 0;
-    tenant.dispositionTransitions.push(
-      SkillDispositionTransitionSchema.parse({
-        kind: "restoration",
-        skillVersionId: skill.skillVersionId,
-        reason: input.reason,
-        actor: input.actor,
-        occurredAt: now,
-        revision: previousRevision + 1,
-      }),
-    );
+    tenant.dispositionTransitions.push(transition);
     return { skill: restoredSkill, auditEvent };
   }
 
@@ -559,6 +559,12 @@ export class InMemoryControlPlaneRepository implements ControlPlaneRepository {
           records: history,
           transitions: tenant.dispositionTransitions,
           skillVersionId,
+          acceptedAtByEventId: new Map(
+            [...tenant.ingestEvents.values()].map((event) => [
+              event.eventId,
+              event.acceptedAt,
+            ]),
+          ),
         });
         if (
           !window.shouldQuarantine ||

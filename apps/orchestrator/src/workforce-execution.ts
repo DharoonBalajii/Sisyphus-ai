@@ -1,5 +1,6 @@
 import { createHash, randomUUID } from "node:crypto";
 import type {
+  AgentPatchProposal,
   AgentReviewVerification,
   EngineeringActivity,
   EngineeringEventType,
@@ -16,29 +17,54 @@ import {
 } from "@sisyphus/ui/contracts";
 import {
   EngineeringExecutionStoppedError,
+  type ExecutionBackend,
   type ExecutionResult,
   type ProjectExecution,
   type ProjectExecutor,
 } from "./execution.js";
-import {
+import type {
   ControlPlaneClient,
-  type LeasedEngineeringTask,
-  type SelectedEngineeringSkill,
+  LeasedEngineeringTask,
+  SelectedEngineeringSkill,
 } from "./control-plane-client.js";
-import { OpenRouterClient } from "./openrouter.js";
+import {
+  AgentCrashError,
+  AgentInfrastructureError,
+  costOf,
+  TokenBudgetExceededError,
+  withInfrastructureRetry,
+  type BackoffPolicy,
+} from "./failures.js";
+import {
+  attributeExecutionFailures,
+  failureTrace,
+  penaltyConfidence,
+  type Attribution,
+  type Suspect,
+} from "./failure-attribution.js";
 import {
   createLocalStaticFallbackPlan,
   createLocalStaticFallbackProposal,
   createLocalStaticFallbackReviewProposal,
 } from "./local-static-fallback.js";
 import { TaskOperationCoordinator } from "./operation-coordinator.js";
-import { scanWorkspace } from "./safety-gate.js";
-import { WorkspaceManager, type TaskWorkspace } from "./workspaces.js";
+import { scanChangedFiles, scanWorkspace, type SafetyFinding } from "./safety-gate.js";
+import { runDependencyGraph, SerialQueue } from "./scheduler.js";
+import { UnchangedWorkError, type ProjectKind, type ProposalResult, type SpecialistClient } from "./specialist-client.js";
+import type { WorkforcePlan } from "./workforce-planning.js";
+import type { AgentCheckout, ProjectContextFile, TaskWorkspace, WorkspaceManager } from "./workspaces.js";
 import {
   assignmentPhase,
   deriveProductContract,
   validateProposalPolicy,
 } from "./workforce-policy.js";
+
+const maximumAttempts = 3;
+const heartbeatMilliseconds = 30_000;
+/** Each round leaves out more work and runs the checks once. */
+const maximumPartRounds = 3;
+/** How many agents are asked in turn when a failed check does not show whose work is the cause. */
+const maximumGuesses = 3;
 
 interface PreparedAssignment {
   readonly agentId: string;
@@ -55,7 +81,17 @@ type AssignmentResult =
       readonly branch: string;
       readonly verification?: AgentReviewVerification;
     }
-  | { readonly kind: "failed"; readonly agentId: string; readonly message: string };
+  /** Only for work that was asked for as a second opinion: the agent found nothing to change. */
+  | { readonly kind: "unchanged"; readonly agentId: string }
+  | {
+      readonly kind: "failed";
+      readonly agentId: string;
+      readonly message: string;
+      /** False when a provider, a CLI or an earlier requirement failed rather than this agent's work. */
+      readonly penalize: boolean;
+    };
+
+type CompletedAssignment = Extract<AssignmentResult, { readonly kind: "completed" }>;
 
 interface IntegratedWorkspace {
   readonly workspace: string;
@@ -68,6 +104,41 @@ interface FailedAssignment {
   readonly message: string;
   readonly check: string;
   readonly confidence: number | null;
+  readonly penalize: boolean;
+}
+
+type IntegrationResult =
+  | { readonly kind: "integrated"; readonly integration: IntegratedWorkspace }
+  | { readonly kind: "failed"; readonly failures: readonly FailedAssignment[] };
+
+interface MergeConflict {
+  readonly kind: "conflict";
+  readonly result: CompletedAssignment;
+  readonly prepared: PreparedAssignment;
+  /** The merged state the branch did not fit on. */
+  readonly baseCommit: string;
+  readonly detail: string;
+  readonly files: string;
+  readonly projectContext: readonly ProjectContextFile[] | undefined;
+}
+
+/** Where the operator can find the result. */
+export type ResultLocation =
+  | {
+      readonly kind: "branch";
+      readonly branch: string;
+      readonly complete: boolean;
+      /** Set when only a part was delivered: that part passed every check without these requirements. */
+      readonly leftOut?: readonly string[];
+    }
+  | { readonly kind: "directory"; readonly directory: string; readonly complete: boolean };
+
+/** The part of the work that passes the checks on its own. */
+interface PassingPart {
+  readonly integration: IntegratedWorkspace;
+  /** Requirements whose work is in it. */
+  readonly kept: ReadonlySet<string>;
+  readonly leftOut: ReadonlySet<string>;
 }
 
 interface ReviewFailure {
@@ -78,304 +149,257 @@ interface ReviewFailure {
   readonly correction: string;
 }
 
-type ReviewRemediation =
-  | { readonly kind: "integrated"; readonly integration: IntegratedWorkspace }
-  | { readonly kind: "accepted-with-warning"; readonly integration: IntegratedWorkspace }
-  | { readonly kind: "blocked" };
+interface Correction {
+  readonly check: string;
+  readonly detail: string;
+  readonly feedback: string;
+  readonly confidence: number;
+  /** The agent may answer that its work is not the cause. */
+  readonly optional?: boolean;
+}
 
+/** Everything one task's stages share. */
+interface Run {
+  readonly task: LeasedEngineeringTask;
+  readonly workspace: TaskWorkspace;
+  readonly coordinator: TaskOperationCoordinator;
+  readonly preparedByAgentId: ReadonlyMap<string, PreparedAssignment>;
+  readonly buildAssignments: readonly PreparedAssignment[];
+  readonly reviewAssignments: readonly PreparedAssignment[];
+  readonly dependsOn: ReadonlyMap<string, readonly string[]>;
+}
+
+export interface WorkforceExecutionDependencies {
+  readonly controlPlane: Pick<ControlPlaneClient, "selectSkills">;
+  readonly workspaces: WorkspaceManager;
+  /** Undefined uses the built-in static templates, which need no model at all. */
+  readonly client: SpecialistClient | undefined;
+  readonly executor: ProjectExecutor;
+  /** The operator's repository to change. Undefined starts a new project. */
+  readonly target?: { readonly repository: string; readonly baseRef?: string | undefined } | undefined;
+  readonly limits: {
+    readonly maxParallelAgents: number;
+    readonly maxTokensPerTask?: number | undefined;
+    readonly backoff?: BackoffPolicy;
+  };
+  readonly signal?: AbortSignal | undefined;
+  readonly isExecutionPermitted: () => Promise<boolean>;
+  readonly publish: (
+    task: LeasedEngineeringTask,
+    operation: EngineeringOperationSummary,
+    events: readonly EngineeringEventSummary[],
+  ) => Promise<void>;
+  readonly recordSkillOutcome: (input: {
+    readonly task: LeasedEngineeringTask;
+    readonly agent: EngineeringAgentSummary;
+    readonly requirementId: string;
+    readonly skills: readonly SelectedEngineeringSkill[];
+    readonly outcome: "passed" | "failed";
+    readonly durationMs: number;
+    readonly evidence: string;
+    readonly score: EngineeringScore;
+  }) => Promise<void>;
+}
+
+/** Runs one leased task from plan to verified result. Create a new instance for each task. */
 export class WorkforceExecution {
-  public constructor(
-    private readonly dependencies: {
-      readonly controlPlane: ControlPlaneClient;
-      readonly workspaces: WorkspaceManager;
-      readonly openRouter: OpenRouterClient | undefined;
-      readonly executor: ProjectExecutor;
-      readonly isExecutionPermitted: () => Promise<boolean>;
-      readonly publish: (
-        task: LeasedEngineeringTask,
-        operation: EngineeringOperationSummary,
-        events: readonly EngineeringEventSummary[],
-      ) => Promise<void>;
-      readonly recordSkillOutcome: (input: {
-        readonly task: LeasedEngineeringTask;
-        readonly agent: EngineeringAgentSummary;
-        readonly requirementId: string;
-        readonly skills: readonly SelectedEngineeringSkill[];
-        readonly outcome: "passed" | "failed";
-        readonly durationMs: number;
-        readonly evidence: string;
-        readonly score: EngineeringScore;
-      }) => Promise<void>;
-    },
-  ) {}
+  readonly #stop = new AbortController();
+  readonly #signal: AbortSignal;
+  /** Requirements whose review findings were never resolved. They must not be reported as passed. */
+  readonly #unresolvedRequirementIds = new Set<string>();
+  readonly #judgedAgentIds = new Set<string>();
+  /** Agents that looked at a failed check and found nothing to change in their own work. */
+  readonly #clearedAgentIds = new Set<string>();
+  /** Builders and reviewers in the order in which their work was last merged. */
+  readonly #mergeOrder: string[] = [];
+  #tokens = 0;
+  #result: ResultLocation | undefined;
+  /** The last state in which every finished piece of work was merged. */
+  #merged: IntegratedWorkspace | undefined;
 
-  public async run(task: LeasedEngineeringTask): Promise<void> {
+  public constructor(private readonly dependencies: WorkforceExecutionDependencies) {
+    this.#signal = dependencies.signal === undefined
+      ? this.#stop.signal
+      : AbortSignal.any([this.#stop.signal, dependencies.signal]);
+  }
+
+  get #project(): ProjectKind {
+    return this.dependencies.target === undefined ? "generated" : "existing";
+  }
+
+  /** Tokens reported by the agents so far. Some CLIs do not report any. */
+  public get tokensUsed(): number {
+    return this.#tokens;
+  }
+
+  /** Resolves to the place where the result was saved, or undefined when there was nothing safe to save. */
+  public async run(task: LeasedEngineeringTask): Promise<ResultLocation | undefined> {
     let workspace: TaskWorkspace | undefined;
     let coordinator: TaskOperationCoordinator | undefined;
+    let run: Run | undefined;
+    const heartbeat = this.#startHeartbeat();
     try {
       await this.#assertExecutionPermitted();
-      const usingLocalStaticFallback = this.dependencies.executor.backend === "local-static";
-      const planned = usingLocalStaticFallback
-        ? {
-            plan: createLocalStaticFallbackPlan(task.request),
-            model: "local-static-fallback",
-            tokens: undefined,
-          }
-        : await this.#openRouter().plan({
-            request: task.request,
-            modelTier: task.modelTier,
-          });
-      const operation = EngineeringOperationSummarySchema.parse({
-        ...task.operation,
-        status: "working",
-        requirements: planned.plan.requirements.map((requirement) => ({
-          id: requirement.id,
-          title: requirement.title,
-          acceptanceCriteria: requirement.acceptanceCriteria,
-          status: "in-progress",
-          ownerAgentId: null,
-        })),
-      });
-      const assignments = planned.plan.requirements.map((requirement) =>
-        newAgent({
-          role: requirement.specialistRole,
-          model: usingLocalStaticFallback
-            ? "local-static-fallback"
-            : this.#openRouter().modelForRole({
-                modelTier: task.modelTier,
-                role: requirement.specialistRole,
-              }),
-          requirementId: requirement.id,
-          activity: "planning-work",
-          detail: "Waiting for an isolated workspace.",
-        }),
-      );
-      const initial = EngineeringOperationSummarySchema.parse({
-        ...operation,
-        requirements: operation.requirements.map((requirement, index) => ({
-          ...requirement,
-          ownerAgentId: assignments[index]?.id ?? null,
-        })),
-        agents: assignments,
-      });
+      workspace = await this.dependencies.workspaces.createTaskWorkspace(task.operation.id, this.dependencies.target);
+      const plan = await this.#plan(task, workspace);
+      const initial = this.#hire(task, plan);
       coordinator = new TaskOperationCoordinator({
         initial,
         publish: async (next, events) => this.dependencies.publish(task, next, events),
       });
-      await coordinator.transition({
-        reduce: (current) => current,
-        events: (current) => [
-          event(current.id, "SPECIFICATION_CREATED", "Sisyphus created a requirement specification from the request."),
-          event(
-            current.id,
-            "AGENTS_HIRED",
-            `Sisyphus assigned ${assignments.length} specialist agents from the requirement plan.`,
-          ),
-        ],
-      });
-
-      workspace = await this.dependencies.workspaces.createTaskWorkspace(initial.id);
-      const prepared = await Promise.all(
-        coordinator.current().agents.map(async (agent) => {
-          const requirement = coordinator
-            ?.current()
-            .requirements.find((candidate) => candidate.id === agent.requirementIds[0]);
-          if (requirement === undefined) {
-            throw new Error("An engineering assignment is missing its requirement.");
-          }
-          return this.#prepareAssignment({ task, coordinator: coordinator!, agent, requirement });
-        }),
-      );
-      const preparedByAgentId = new Map(prepared.map((item) => [item.agentId, item]));
-      const reviewAssignments = prepared.filter((assignment) => assignment.phase === "review");
-      const buildAssignments = prepared.filter((assignment) => assignment.phase === "build");
-      if (buildAssignments.length === 0) {
-        throw new Error("The workforce plan did not assign an implementation specialist.");
-      }
-      if (reviewAssignments.length > 0) {
-        await coordinator.transition({
-          reduce: (current) => ({
-            ...current,
-            agents: current.agents.map((agent) =>
-              reviewAssignments.some((assignment) => assignment.agentId === agent.id)
-                ? {
-                    ...agent,
-                    status: "waiting",
-                    activity: "waiting-for-integration",
-                    activityDetail: "Waiting for a real integrated project snapshot before review.",
-                    updatedAt: new Date().toISOString(),
-                  }
-                : agent,
-            ),
-          }),
-          events: [],
-        });
-      }
-
-      const buildResults = await this.#runParallelAssignments({
+      run = await this.#prepare({
         task,
         workspace,
         coordinator,
-        assignments: buildAssignments,
+        dependsOn: new Map(plan.requirements.map(({ id, dependsOn }) => [id, dependsOn ?? []])),
       });
-      const failedBuilds = failuresFromResults(buildResults, preparedByAgentId);
-      if (failedBuilds.length > 0) {
-        await this.#blockAssignments({ task, coordinator, preparedByAgentId, failures: failedBuilds });
-        return;
-      }
-      let integration = await this.#integrateAssignments({
-        task,
-        workspace,
-        coordinator,
-        preparedByAgentId,
-        results: completedResults(buildResults),
-      });
-      if (integration === undefined) return;
 
-      if (reviewAssignments.length > 0) {
-        const reviewedIntegration = await this.#runReviewCycle({
-          task,
-          workspace,
-          coordinator,
-          preparedByAgentId,
-          buildAssignments,
-          reviewAssignments,
-          integration,
-        });
-        if (reviewedIntegration === undefined) return;
-        integration = reviewedIntegration;
+      const built = await this.#runBuildGraph(run, plan);
+      if (built.kind === "failed") {
+        await this.#keepPartialResult(run, built.failures);
+        await this.#blockAssignments(run, built.failures);
+        return this.#result;
       }
-
-      await coordinator.transition({
-        reduce: (current) => ({
-          ...current,
-          status: "safety-review",
-          safety: { status: "running", findings: 0 },
-        }),
-        events: (current) => [
-          event(current.id, "SAFETY_SCAN_STARTED", "Sisyphus started the generated-project safety gate."),
-        ],
-      });
-      const safety = await scanWorkspace(integration.workspace);
-      if (!safety.passed) {
-        await coordinator.transition({
-          reduce: (current) => ({
-            ...block(
-              current,
-              evidence({
-                check: "Safety gate",
-                outcome: "failed",
-                detail:
-                  safety.findings.find((finding) => finding.severity === "critical")?.detail ??
-                  "The safety policy rejected the generated project.",
-                primaryAgentId: null,
-                confidence: null,
-              }),
-            ),
-            safety: { status: "failed", findings: safety.findings.length },
-          }),
-          events: (current) => [
-            event(current.id, "SAFETY_SCAN_FAILED", "The safety gate blocked generated project execution."),
-            event(current.id, "WORKFLOW_BLOCKED", "The safety gate blocked generated project execution."),
-          ],
-        });
-        return;
-      }
-
-      const archive = await this.dependencies.workspaces.archiveIntegration(integration.workspace);
-      await coordinator.transition({
-        reduce: (current) => ({
-          ...current,
-          status: "sandbox-running",
-          safety: { status: "passed", findings: safety.findings.length },
-          sandbox: { status: "queued", buildId: null, detectedPort: null },
-          evidence: [
-            ...current.evidence,
-            evidence({
-              check: "Generated source archive",
-              outcome: "passed",
-              detail: `Saved the integrated source to ${archive.directory}.`,
-            }),
-          ].slice(-50),
-        }),
-        events: (current) => [
-          event(current.id, "SAFETY_SCAN_PASSED", "The generated project passed the static safety gate."),
-          event(current.id, "FILE_CHANGED", `Saved generated source to execution folder ${archive.slot}.`),
-        ],
-      });
-      const execution = await this.dependencies.executor.execute({
-        taskId: coordinator.current().id,
-        integrationCommit: integration.commitId,
-        workspace: integration.workspace,
-        expectedPlan: safety.executionPlan,
-        shouldContinue: () => this.dependencies.isExecutionPermitted(),
-        onExecutionStarted: async ({ backend, executionId, detectedPort }) => {
-          await coordinator!.transition({
-            reduce: (current) => ({
-              ...current,
-              sandbox: { status: "running", buildId: executionId, detectedPort },
-            }),
-            events: (current) => [
-              backend === "local-static"
-                ? event(current.id, "LOCAL_EXECUTION_STARTED", `Local static executor ${executionId} started a guarded loopback verification run.`)
-                : event(current.id, "AWS_SANDBOX_STARTED", `CodeBuild ${executionId} accepted the isolated source artifact.`),
-              backend === "local-static"
-                ? event(current.id, "BUILD_STARTED", "The local executor is verifying the generated static artifact without running generated commands.")
-                : event(current.id, "BUILD_STARTED", "The trusted sandbox runner started dependency installation and the project build."),
-              backend === "local-static"
-                ? event(current.id, "TEST_STARTED", "The local static executor records only deterministic delivery and health checks.")
-                : event(current.id, "TEST_STARTED", "The trusted sandbox runner will execute the project's declared automated tests."),
-            ],
-          });
-        },
-      });
-      await coordinator.transition({
-        reduce: (current) => projectExecutionResult(current, execution),
-        events: (current) => executionEvents(current.id, execution),
-      });
-      await this.#recordExecutionSkillOutcomes({ task, coordinator, preparedByAgentId, result: execution.result });
+      const reviewed = await this.#runReviewCycle(run, built.integration);
+      if (reviewed !== undefined) await this.#verify(run, reviewed);
+      return this.#result;
     } catch (error: unknown) {
-      if (error instanceof EngineeringExecutionStoppedError) {
-        return;
-      }
-      const message = error instanceof Error ? error.message : "The engineering orchestrator encountered an unknown failure.";
-      if (coordinator === undefined) {
-        const operation = block(
-          task.operation,
-          evidence({
-            check: "Engineering orchestrator",
-            outcome: "failed",
-            detail: message.slice(0, 500),
-            primaryAgentId: null,
-            confidence: null,
-          }),
-        );
-        await this.dependencies.publish(task, operation, [
-          event(task.operation.id, "WORKFLOW_BLOCKED", "The orchestration workflow could not complete."),
-        ]);
-      } else {
-        await coordinator.transition({
-          reduce: (current) =>
-            block(
-              current,
-              evidence({
-                check: "Engineering orchestrator",
-                outcome: "failed",
-                detail: message.slice(0, 500),
-                primaryAgentId: null,
-                confidence: null,
-              }),
-            ),
-          events: (current) => [
-            event(current.id, "WORKFLOW_BLOCKED", "The orchestration workflow could not complete."),
-          ],
-        });
-      }
+      if (await this.#wasStopped(error)) return undefined;
+      // Saving is a courtesy here. The original failure is what the operator must see.
+      if (run !== undefined) await this.#keepPartialResult(run).catch(() => undefined);
+      await this.#reportFailure(task, coordinator, error);
+      return this.#result;
     } finally {
+      clearInterval(heartbeat);
       if (workspace !== undefined) {
         await this.dependencies.workspaces.cleanup(workspace).catch(() => undefined);
       }
     }
+  }
+
+  /** Keeps the lease alive during long agent runs and stops the agents as soon as an administrator does. */
+  #startHeartbeat(): NodeJS.Timeout {
+    return setInterval(() => {
+      this.dependencies.isExecutionPermitted().then(
+        (permitted) => {
+          if (!permitted) this.#stop.abort(new EngineeringExecutionStoppedError());
+        },
+        // One missed heartbeat proves nothing. The next stage checks again.
+        () => undefined,
+      );
+    }, heartbeatMilliseconds);
+  }
+
+  async #plan(task: LeasedEngineeringTask, workspace: TaskWorkspace): Promise<WorkforcePlan> {
+    const client = this.dependencies.client;
+    if (client === undefined) return createLocalStaticFallbackPlan(task.request);
+    const planned = await withInfrastructureRetry({
+      signal: this.#signal,
+      ...(this.dependencies.limits.backoff === undefined ? {} : { policy: this.dependencies.limits.backoff }),
+      operation: async () => {
+        this.#assertBudget();
+        const checkout = client.needsCheckout
+          ? await this.dependencies.workspaces.openAgentCheckout({ task: workspace })
+          : undefined;
+        try {
+          const projectContext = checkout !== undefined || this.#project === "generated"
+            ? undefined
+            : await this.dependencies.workspaces.readProjectContext(workspace.repository, { query: task.request });
+          return await this.#charge(client.plan({
+            request: task.request,
+            modelTier: task.modelTier,
+            project: this.#project,
+            checkout,
+            signal: this.#signal,
+            ...(projectContext === undefined ? {} : { projectContext }),
+          }));
+        } finally {
+          await checkout?.dispose();
+        }
+      },
+    });
+    return planned.plan;
+  }
+
+  #hire(task: LeasedEngineeringTask, plan: WorkforcePlan): EngineeringOperationSummary {
+    const assignments = plan.requirements.map((requirement) =>
+      newAgent({
+        role: requirement.specialistRole,
+        model: this.#modelFor(task, requirement.specialistRole),
+        requirementId: requirement.id,
+        activity: "planning-work",
+        detail: "Waiting for an isolated workspace.",
+      }),
+    );
+    return EngineeringOperationSummarySchema.parse({
+      ...task.operation,
+      status: "working",
+      requirements: plan.requirements.map((requirement, index) => ({
+        id: requirement.id,
+        title: requirement.title,
+        acceptanceCriteria: requirement.acceptanceCriteria,
+        status: "in-progress",
+        ownerAgentId: assignments[index]?.id ?? null,
+      })),
+      agents: assignments,
+    });
+  }
+
+  async #prepare(input: Pick<Run, "task" | "workspace" | "coordinator" | "dependsOn">): Promise<Run> {
+    const { coordinator } = input;
+    await coordinator.transition({
+      reduce: (current) => current,
+      events: (current) => [
+        event(current.id, "SPECIFICATION_CREATED", "Sisyphus created a requirement specification from the request."),
+        event(
+          current.id,
+          "AGENTS_HIRED",
+          `Sisyphus assigned ${current.agents.length} specialist agents from the requirement plan.`,
+        ),
+      ],
+    });
+    const prepared = await Promise.all(
+      coordinator.current().agents.map(async (agent) => {
+        const requirement = coordinator
+          .current()
+          .requirements.find((candidate) => candidate.id === agent.requirementIds[0]);
+        if (requirement === undefined) {
+          throw new Error("An engineering assignment is missing its requirement.");
+        }
+        return this.#prepareAssignment({ ...input, agent, requirement });
+      }),
+    );
+    const reviewAssignments = prepared.filter((assignment) => assignment.phase === "review");
+    const buildAssignments = prepared.filter((assignment) => assignment.phase === "build");
+    if (buildAssignments.length === 0) {
+      throw new Error("The workforce plan did not assign an implementation specialist.");
+    }
+    if (reviewAssignments.length > 0) {
+      const reviewerIds = new Set(reviewAssignments.map((assignment) => assignment.agentId));
+      await coordinator.transition({
+        reduce: (current) => ({
+          ...current,
+          agents: current.agents.map((agent) =>
+            reviewerIds.has(agent.id)
+              ? {
+                  ...agent,
+                  status: "waiting",
+                  activity: "waiting-for-integration",
+                  activityDetail: "Waiting for a real integrated project snapshot before review.",
+                  updatedAt: new Date().toISOString(),
+                }
+              : agent,
+          ),
+        }),
+        events: [],
+      });
+    }
+    return {
+      ...input,
+      preparedByAgentId: new Map(prepared.map((item) => [item.agentId, item])),
+      buildAssignments,
+      reviewAssignments,
+    };
   }
 
   async #prepareAssignment(input: {
@@ -434,274 +458,599 @@ export class WorkforceExecution {
     };
   }
 
-  async #runParallelAssignments(input: {
-    readonly task: LeasedEngineeringTask;
-    readonly workspace: TaskWorkspace;
-    readonly coordinator: TaskOperationCoordinator;
-    readonly assignments: readonly PreparedAssignment[];
-    readonly baseCommit?: string;
-    readonly projectContext?: readonly { readonly path: string; readonly content: string }[];
-    readonly reviewableRequirements?: readonly EngineeringRequirement[];
-    readonly startAttempts?: ReadonlyMap<string, number>;
-    readonly feedbackByAgentId?: ReadonlyMap<string, string>;
-  }): Promise<readonly AssignmentResult[]> {
-    const settled = await Promise.allSettled(
-      input.assignments.map((assignment) => {
-        const startAttempt = input.startAttempts?.get(assignment.agentId);
-        const feedback = input.feedbackByAgentId?.get(assignment.agentId);
-        return this.#runAssignment({
-          task: input.task,
-          workspace: input.workspace,
-          coordinator: input.coordinator,
-          assignment,
-          ...(input.baseCommit === undefined ? {} : { baseCommit: input.baseCommit }),
-          ...(input.projectContext === undefined ? {} : { projectContext: input.projectContext }),
-          ...(input.reviewableRequirements === undefined
-            ? {}
-            : { reviewableRequirements: input.reviewableRequirements }),
-          ...(startAttempt === undefined ? {} : { startAttempt }),
-          ...(feedback === undefined ? {} : { feedback }),
+  /**
+   * Each builder starts once the requirements it depends on are merged, working on top of
+   * them. Merges happen one at a time, so every conflict is found against real code.
+   */
+  async #runBuildGraph(run: Run, plan: WorkforcePlan): Promise<IntegrationResult> {
+    const merges = new SerialQueue();
+    let head: IntegratedWorkspace | undefined;
+    const byRequirementId = new Map(run.buildAssignments.map((assignment) => [assignment.requirement.id, assignment]));
+    const dependencies = new Map(plan.requirements.map((requirement) => [requirement.id, requirement.dependsOn ?? []]));
+    const outcomes = await runDependencyGraph({
+      nodes: run.buildAssignments.map(({ requirement }) => ({
+        id: requirement.id,
+        dependsOn: (dependencies.get(requirement.id) ?? []).filter((id) => byRequirementId.has(id)),
+      })),
+      concurrency: this.dependencies.limits.maxParallelAgents,
+      run: async (requirementId) => {
+        const assignment = byRequirementId.get(requirementId);
+        if (assignment === undefined) throw new Error(`No agent owns ${requirementId}.`);
+        const start = await merges.run(async () => ({
+          baseCommit: head?.commitId,
+          projectContext: await this.#contextFor(run, head, assignment),
+        }));
+        const result = await this.#runAssignment({ run, assignment, ...start });
+        if (result.kind !== "completed") throw new AssignmentFailedError(failuresFromResults([result], run.preparedByAgentId));
+        const first = await merges.run(async () => {
+          const outcome = await this.#merge(run, [result], head?.commitId);
+          if (outcome.kind === "integrated") head = outcome.integration;
+          return outcome;
         });
-      }),
-    );
-    return settled.map((result, index) => {
-      if (result.status === "fulfilled") return result.value;
-      const assignment = input.assignments[index];
-      if (assignment === undefined) throw new Error("A concurrent assignment result could not be matched to its agent.");
-      return {
-        kind: "failed",
-        agentId: assignment.agentId,
-        message: result.reason instanceof Error ? result.reason.message.slice(0, 300) : "The assignment failed before reporting a result.",
-      };
+        if (first.kind === "integrated") return;
+        // Redoing the work takes as long as doing it, so the other agents keep merging meanwhile.
+        const redone = await this.#redoAfterConflict(run, first);
+        if (redone.kind === "failed") throw new AssignmentFailedError(redone.failures);
+        // A second conflict is solved while holding the queue: nobody can move the target again.
+        const merged = await merges.run(async () => {
+          const integrated = await this.#integrateAssignments({ run, results: [redone.result], baseCommit: head?.commitId });
+          if (integrated.kind === "integrated") head = integrated.integration;
+          return integrated;
+        });
+        if (merged.kind === "failed") throw new AssignmentFailedError(merged.failures);
+      },
+    });
+    const failures: FailedAssignment[] = [];
+    for (const [requirementId, outcome] of outcomes) {
+      if (outcome.kind === "completed") continue;
+      if (outcome.kind === "failed") {
+        if (!(outcome.error instanceof AssignmentFailedError)) throw outcome.error;
+        failures.push(...outcome.error.failures);
+        continue;
+      }
+      failures.push({
+        agentId: byRequirementId.get(requirementId)?.agentId ?? "unknown-agent",
+        requirementId,
+        message: `${requirementId} did not start because ${outcome.because} was not finished.`,
+        check: "Requirement dependency",
+        confidence: null,
+        penalize: false,
+      });
+    }
+    if (failures.length > 0) return { kind: "failed", failures };
+    if (head === undefined) throw new Error("The build stage finished without any merged work.");
+    return { kind: "integrated", integration: head };
+  }
+
+  /** CLI agents read their checkout. API models need the relevant files in the request. */
+  async #contextFor(
+    run: Pick<Run, "task" | "workspace">,
+    head: IntegratedWorkspace | undefined,
+    assignment: PreparedAssignment,
+    prefer: readonly string[] = [],
+  ): Promise<readonly ProjectContextFile[] | undefined> {
+    if (this.dependencies.client?.needsCheckout === true) return undefined;
+    if (head === undefined && this.#project === "generated") return undefined;
+    return this.dependencies.workspaces.readProjectContext(head?.workspace ?? run.workspace.repository, {
+      prefer,
+      query: `${assignment.requirement.title} ${assignment.requirement.acceptanceCriteria.join(" ")} ${run.task.request}`,
     });
   }
 
-  async #runReviewCycle(input: {
-    readonly task: LeasedEngineeringTask;
-    readonly workspace: TaskWorkspace;
-    readonly coordinator: TaskOperationCoordinator;
-    readonly preparedByAgentId: ReadonlyMap<string, PreparedAssignment>;
-    readonly buildAssignments: readonly PreparedAssignment[];
-    readonly reviewAssignments: readonly PreparedAssignment[];
-    readonly integration: IntegratedWorkspace;
-  }): Promise<IntegratedWorkspace | undefined> {
-    let integration = input.integration;
-    let pendingReviews = [...input.reviewAssignments];
-    let startAttempts: ReadonlyMap<string, number> | undefined;
-    const reviewableRequirements = input.buildAssignments.map((assignment) => assignment.requirement);
+  async #runParallelAssignments(
+    run: Run,
+    assignments: readonly PreparedAssignment[],
+    input: {
+      readonly integration: IntegratedWorkspace;
+      readonly reviewableRequirements?: readonly EngineeringRequirement[];
+      readonly startAttempts?: ReadonlyMap<string, number>;
+      readonly optionalAgentIds?: ReadonlySet<string>;
+      readonly feedbackByAgentId?: ReadonlyMap<string, string>;
+    },
+  ): Promise<readonly AssignmentResult[]> {
+    const byAgentId = new Map(assignments.map((assignment) => [assignment.agentId, assignment]));
+    const outcomes = await runDependencyGraph({
+      nodes: assignments.map((assignment) => ({ id: assignment.agentId, dependsOn: [] })),
+      concurrency: this.dependencies.limits.maxParallelAgents,
+      run: async (agentId) => {
+        const assignment = byAgentId.get(agentId);
+        if (assignment === undefined) throw new Error("A concurrent assignment could not be matched to its agent.");
+        const startAttempt = input.startAttempts?.get(agentId);
+        const feedback = input.feedbackByAgentId?.get(agentId);
+        return this.#runAssignment({
+          run,
+          assignment,
+          baseCommit: input.integration.commitId,
+          projectContext: await this.#contextFor(run, input.integration, assignment),
+          mayLeaveUnchanged: input.optionalAgentIds?.has(agentId) === true,
+          ...(input.reviewableRequirements === undefined ? {} : { reviewableRequirements: input.reviewableRequirements }),
+          ...(startAttempt === undefined ? {} : { startAttempt }),
+          ...(feedback === undefined ? {} : { feedback }),
+        });
+      },
+    });
+    return assignments.map((assignment) => {
+      const outcome = outcomes.get(assignment.agentId);
+      if (outcome?.kind === "completed") return outcome.value;
+      throw outcome?.kind === "failed" ? outcome.error : new Error("An assignment ended without a result.");
+    });
+  }
+
+  async #runReviewCycle(run: Run, built: IntegratedWorkspace): Promise<IntegratedWorkspace | undefined> {
+    let integration = built;
+    let pendingReviews = run.reviewAssignments;
+    const reviewableRequirements = run.buildAssignments.map((assignment) => assignment.requirement);
 
     while (pendingReviews.length > 0) {
-      const projectContext = await this.dependencies.workspaces.readProjectContext(integration.workspace);
-      const reviewResults = await this.#runParallelAssignments({
-        task: input.task,
-        workspace: input.workspace,
-        coordinator: input.coordinator,
-        assignments: pendingReviews,
-        baseCommit: integration.commitId,
-        projectContext,
-        reviewableRequirements,
-        ...(startAttempts === undefined ? {} : { startAttempts }),
-      });
-      const failedReviews = failuresFromResults(reviewResults, input.preparedByAgentId);
-      if (failedReviews.length > 0) {
-        await this.#blockAssignments({
-          task: input.task,
-          coordinator: input.coordinator,
-          preparedByAgentId: input.preparedByAgentId,
-          failures: failedReviews,
-        });
+      const reviewResults = await this.#runParallelAssignments(run, pendingReviews, { integration, reviewableRequirements });
+      const failedReviews = failuresFromResults(reviewResults, run.preparedByAgentId);
+      // Nobody else can stand in for a security review, so a missing one stops the task.
+      const missingSecurityReview = failedReviews.filter((failure) => isSecurityReviewer(failure.agentId, run.preparedByAgentId));
+      if (missingSecurityReview.length > 0) {
+        await this.#blockAssignments(run, missingSecurityReview);
         return undefined;
       }
-      const reviewedIntegration = await this.#integrateAssignments({
-        task: input.task,
-        workspace: input.workspace,
-        coordinator: input.coordinator,
-        preparedByAgentId: input.preparedByAgentId,
-        results: completedResults(reviewResults),
-        baseCommit: integration.commitId,
-        projectContext,
-      });
-      if (reviewedIntegration === undefined) return undefined;
-      integration = reviewedIntegration;
+      if (failedReviews.length > 0) await this.#recordMissingReviews(run, failedReviews);
+      const completed = completedResults(reviewResults);
+      // A review report is a file of a generated project, but has no place in the operator's own.
+      if (completed.length > 0 && this.#project === "generated") {
+        const reviewed = await this.#integrateAssignments({ run, results: completed, baseCommit: integration.commitId });
+        if (reviewed.kind === "failed") {
+          await this.#blockAssignments(run, reviewed.failures);
+          return undefined;
+        }
+        integration = reviewed.integration;
+      }
 
       const reviewFailures = reviewFailuresFromResults(reviewResults);
       if (reviewFailures.length === 0) return integration;
-      const remediated = await this.#remediateReviewFailures({
-        task: input.task,
-        workspace: input.workspace,
-        coordinator: input.coordinator,
-        preparedByAgentId: input.preparedByAgentId,
-        buildAssignments: input.buildAssignments,
-        integration,
-        failures: reviewFailures,
-      });
-      if (remediated.kind === "blocked") return undefined;
-      integration = remediated.integration;
-      if (remediated.kind === "accepted-with-warning") return integration;
+      const corrections = this.#correctionsFromReview(run, reviewFailures);
+      const exhausted = this.#exhaustedBuilders(run, [...corrections.keys()]).map((assignment): FailedAssignment => ({
+        agentId: assignment.agentId,
+        requirementId: assignment.requirement.id,
+        message: `Review evidence still found unresolved issues in ${assignment.requirement.id} after the third implementation attempt.`,
+        check: "Review verification",
+        confidence: 0.8,
+        penalize: true,
+      }));
+      if (exhausted.length > 0) {
+        if (reviewFailures.some((failure) => isSecurityReviewer(failure.reviewerAgentId, run.preparedByAgentId))) {
+          await this.#blockAssignments(run, exhausted);
+          return undefined;
+        }
+        for (const failure of reviewFailures) this.#unresolvedRequirementIds.add(failure.targetRequirementId);
+        await this.#recordReviewWarning({ coordinator: run.coordinator, failures: reviewFailures, exhausted });
+        return integration;
+      }
 
-      const affectedReviewerIds = new Set(reviewFailures.map((failure) => failure.reviewerAgentId));
-      pendingReviews = input.reviewAssignments.filter((assignment) => affectedReviewerIds.has(assignment.agentId));
-      startAttempts = new Map(
-        pendingReviews.map((assignment) => [
-          assignment.agentId,
-          (input.coordinator.current().agents.find((agent) => agent.id === assignment.agentId)?.iteration ?? 1) + 1,
-        ]),
-      );
+      const corrected = await this.#correct(run, integration, corrections, "Source inspection found a failed acceptance criterion before sandbox execution.");
+      if (corrected === undefined) return undefined;
+      integration = corrected;
+      // Only the reviewers that found something look again, each with a fresh set of attempts.
+      const reviewerIds = new Set(reviewFailures.map((failure) => failure.reviewerAgentId));
+      pendingReviews = run.reviewAssignments.filter((assignment) => reviewerIds.has(assignment.agentId));
     }
     return integration;
   }
 
-  async #remediateReviewFailures(input: {
-    readonly task: LeasedEngineeringTask;
-    readonly workspace: TaskWorkspace;
-    readonly coordinator: TaskOperationCoordinator;
-    readonly preparedByAgentId: ReadonlyMap<string, PreparedAssignment>;
-    readonly buildAssignments: readonly PreparedAssignment[];
-    readonly integration: IntegratedWorkspace;
-    readonly failures: readonly ReviewFailure[];
-  }): Promise<ReviewRemediation> {
-    const buildersByRequirementId = new Map(
-      input.buildAssignments.map((assignment) => [assignment.requirement.id, assignment]),
-    );
-    const failuresByBuilder = new Map<string, ReviewFailure[]>();
-    for (const failure of input.failures) {
-      const builder = buildersByRequirementId.get(failure.targetRequirementId);
+  #correctionsFromReview(run: Run, failures: readonly ReviewFailure[]): ReadonlyMap<string, readonly Correction[]> {
+    const builders = new Map(run.buildAssignments.map((assignment) => [assignment.requirement.id, assignment]));
+    const corrections = new Map<string, Correction[]>();
+    for (const failure of failures) {
+      const builder = builders.get(failure.targetRequirementId);
       if (builder === undefined) {
         throw new Error(`A review finding targeted the unknown implementation requirement ${failure.targetRequirementId}.`);
       }
-      const existing = failuresByBuilder.get(builder.agentId) ?? [];
-      failuresByBuilder.set(builder.agentId, [...existing, failure]);
-    }
-
-    const exhausted = [...failuresByBuilder.entries()].flatMap(([agentId, failures]) => {
-      const agent = input.coordinator.current().agents.find((candidate) => candidate.id === agentId);
-      const prepared = input.preparedByAgentId.get(agentId);
-      if (agent === undefined || prepared === undefined || agent.iteration < 3) return [];
-      return [
+      corrections.set(builder.agentId, [
+        ...(corrections.get(builder.agentId) ?? []),
         {
-          agentId,
-          requirementId: prepared.requirement.id,
-          message: `Review evidence still found ${failures.length} unresolved requirement issue${failures.length === 1 ? "" : "s"} after the third implementation attempt.`,
           check: "Review verification",
+          detail: `${failure.criterion}: ${failure.evidence}`,
+          feedback: `Requirement ${failure.targetRequirementId} failed ${failure.criterion}. Evidence: ${failure.evidence} Required correction: ${failure.correction}`,
           confidence: 0.8,
-        } satisfies FailedAssignment,
-      ];
-    });
-    if (exhausted.length > 0) {
-      if (hasSecurityReviewFailure(input.failures, input.preparedByAgentId)) {
-        await this.#blockAssignments({
-          task: input.task,
-          coordinator: input.coordinator,
-          preparedByAgentId: input.preparedByAgentId,
-          failures: exhausted,
-        });
-        return { kind: "blocked" };
-      }
-      await this.#recordReviewWarning({
-        coordinator: input.coordinator,
-        failures: input.failures,
-        exhausted,
-      });
-      return { kind: "accepted-with-warning", integration: input.integration };
+        },
+      ]);
     }
+    return corrections;
+  }
 
-    const retryAssignments = [...failuresByBuilder.keys()].flatMap((agentId) => {
-      const assignment = input.preparedByAgentId.get(agentId);
-      return assignment === undefined ? [] : [assignment];
+  #exhaustedBuilders(run: Run, agentIds: readonly string[]): readonly PreparedAssignment[] {
+    return agentIds.flatMap((agentId) => {
+      const agent = run.coordinator.current().agents.find((candidate) => candidate.id === agentId);
+      const assignment = run.preparedByAgentId.get(agentId);
+      return agent === undefined || assignment === undefined || agent.iteration < maximumAttempts ? [] : [assignment];
     });
-    const feedbackByAgentId = new Map(
-      retryAssignments.map((assignment) => {
-        const failures = failuresByBuilder.get(assignment.agentId) ?? [];
-        return [
-          assignment.agentId,
-          failures
-            .map(
-              (failure) =>
-                `Requirement ${failure.targetRequirementId} failed ${failure.criterion}. Evidence: ${failure.evidence} Required correction: ${failure.correction}`,
-            )
-            .join(" "),
-        ] as const;
-      }),
-    );
+  }
+
+  /** Sends exact findings back to the builders that own them and merges what they return. */
+  async #correct(
+    run: Run,
+    integration: IntegratedWorkspace,
+    corrections: ReadonlyMap<string, readonly Correction[]>,
+    reason: string,
+  ): Promise<IntegratedWorkspace | undefined> {
+    const assignments = [...corrections.keys()].flatMap((agentId) => run.preparedByAgentId.get(agentId) ?? []);
     const startAttempts = new Map(
-      retryAssignments.map((assignment) => [
-        assignment.agentId,
-        (input.coordinator.current().agents.find((agent) => agent.id === assignment.agentId)?.iteration ?? 1) + 1,
+      assignments.map(({ agentId }) => [
+        agentId,
+        (run.coordinator.current().agents.find((agent) => agent.id === agentId)?.iteration ?? 1) + 1,
       ]),
     );
-    await input.coordinator.transition({
+    await run.coordinator.transition({
       reduce: (current) => ({
         ...current,
         status: "retrying",
         agents: current.agents.map((agent) => {
-          const failures = failuresByBuilder.get(agent.id);
-          return failures === undefined
+          const count = corrections.get(agent.id)?.length;
+          return count === undefined
             ? agent
             : {
                 ...agent,
                 status: "retrying",
                 activity: "preparing-retry",
-                activityDetail: `Applying targeted corrections for ${failures.length} review finding${failures.length === 1 ? "" : "s"}.`,
+                activityDetail: `Applying targeted corrections for ${count} finding${count === 1 ? "" : "s"}.`,
                 updatedAt: new Date().toISOString(),
               };
         }),
         evidence: [
           ...current.evidence,
-          ...retryAssignments.flatMap((assignment) =>
-            (failuresByBuilder.get(assignment.agentId) ?? []).map((failure) =>
+          ...assignments.flatMap((assignment) =>
+            (corrections.get(assignment.agentId) ?? []).map((correction) =>
               evidence({
-                check: "Review verification",
+                check: correction.check,
                 outcome: "failed",
-                detail: `${failure.criterion}: ${failure.evidence}`.slice(0, 500),
-                requirementId: failure.targetRequirementId,
+                detail: correction.detail,
+                requirementId: assignment.requirement.id,
                 primaryAgentId: assignment.agentId,
-                confidence: 0.8,
+                confidence: correction.confidence,
               }),
             ),
           ),
         ].slice(-50),
       }),
       events: (current) => [
-        event(current.id, "TEST_FAILED", "Source inspection found a failed acceptance criterion before sandbox execution."),
-        ...retryAssignments.flatMap((assignment) => [
-          event(current.id, "FAILURE_ATTRIBUTED", `Sisyphus attributed the review finding to ${assignment.role}'s requirement ownership.`),
+        event(current.id, "TEST_FAILED", reason),
+        ...assignments.flatMap((assignment) => [
+          event(current.id, "FAILURE_ATTRIBUTED", `Sisyphus attributed the finding to ${assignment.role}'s requirement ownership.`),
           event(current.id, "FEEDBACK_GENERATED", `Sisyphus generated precise corrective feedback for ${assignment.requirement.id}.`),
           event(current.id, "AGENT_RETRYING", `${assignment.role} is retrying only ${assignment.requirement.id}.`),
         ]),
       ],
     });
-
-    const projectContext = await this.dependencies.workspaces.readProjectContext(input.integration.workspace);
-    const retryResults = await this.#runParallelAssignments({
-      task: input.task,
-      workspace: input.workspace,
-      coordinator: input.coordinator,
-      assignments: retryAssignments,
-      baseCommit: input.integration.commitId,
-      projectContext,
+    const optionalAgentIds = new Set(
+      [...corrections].flatMap(([agentId, items]) => items.every((item) => item.optional === true) ? [agentId] : []),
+    );
+    const results = await this.#runParallelAssignments(run, assignments, {
+      integration,
       startAttempts,
-      feedbackByAgentId,
+      optionalAgentIds,
+      feedbackByAgentId: new Map(
+        [...corrections].map(([agentId, items]) => [agentId, items.map((item) => item.feedback).join("\n")]),
+      ),
     });
-    const failedRetries = failuresFromResults(retryResults, input.preparedByAgentId);
-    if (failedRetries.length > 0) {
-      await this.#blockAssignments({
-        task: input.task,
-        coordinator: input.coordinator,
-        preparedByAgentId: input.preparedByAgentId,
-        failures: failedRetries,
+    // The checks run again either way, so a second opinion that led nowhere stops nothing.
+    for (const result of results) if (result.kind === "unchanged") this.#clearedAgentIds.add(result.agentId);
+    const failures = failuresFromResults(results, run.preparedByAgentId).filter(({ agentId }) => !optionalAgentIds.has(agentId));
+    // What the others did correct belongs in the result that is kept.
+    const completed = completedResults(results);
+    if (failures.length > 0 && completed.length > 0) await this.#merge(run, completed, integration.commitId);
+    const merged: IntegrationResult = failures.length > 0
+      ? { kind: "failed", failures }
+      : await this.#integrateAssignments({ run, results: completed, baseCommit: integration.commitId });
+    if (merged.kind === "integrated") return merged.integration;
+    await this.#keepPartialResult(run, merged.failures);
+    await this.#blockAssignments(run, merged.failures);
+    return undefined;
+  }
+
+  async #recordMissingReviews(run: Run, failures: readonly FailedAssignment[]): Promise<void> {
+    await run.coordinator.transition({
+      reduce: (current) => ({
+        ...current,
+        evidence: [
+          ...current.evidence,
+          ...failures.map((failure) =>
+            evidence({
+              check: "Review unavailable",
+              outcome: "blocked",
+              detail: `This review did not happen: ${failure.message}`,
+              requirementId: failure.requirementId,
+            }),
+          ),
+        ].slice(-50),
+      }),
+      events: (current) =>
+        failures.map((failure) =>
+          event(current.id, "REVIEW_WARNING_RECORDED", `The review ${failure.requirementId} did not happen. The checks still run, but the result needs your own review.`),
+        ),
+    });
+    for (const failure of failures) this.#unresolvedRequirementIds.add(failure.requirementId);
+  }
+
+  /** Safety, then real execution. A failure goes back to the agent it points at while attempts remain. */
+  async #verify(run: Run, reviewed: IntegratedWorkspace): Promise<void> {
+    let integration = reviewed;
+    let guesses = 0;
+    for (;;) {
+      await run.coordinator.transition({
+        reduce: (current) => ({ ...current, status: "safety-review", safety: { status: "running", findings: 0 } }),
+        events: (current) => [
+          event(current.id, "SAFETY_SCAN_STARTED", "Sisyphus started the project safety gate."),
+        ],
       });
-      return { kind: "blocked" };
+      const changedFiles = await this.dependencies.workspaces.changedSinceBase(run.workspace, integration.commitId);
+      const safety = this.#project === "existing"
+        ? { ...(await scanChangedFiles(integration.workspace, changedFiles)), executionPlan: "package" as const }
+        : await scanWorkspace(integration.workspace);
+      if (!safety.passed) {
+        const corrected = await this.#correctSafety(run, integration, safety.findings);
+        if (corrected === undefined) return;
+        integration = corrected;
+        continue;
+      }
+      await run.coordinator.transition({
+        reduce: (current) => ({
+          ...current,
+          status: "sandbox-running",
+          safety: { status: "passed", findings: safety.findings.length },
+          sandbox: { status: "queued", buildId: null, detectedPort: null },
+        }),
+        events: (current) => [event(current.id, "SAFETY_SCAN_PASSED", "The project passed the static safety gate.")],
+      });
+      const execution = await this.#execute(run, integration, safety.executionPlan);
+      const attributions = execution.result === undefined || execution.result.passed ? [] : this.#blame(run, execution.result);
+      const [attribution, ...others] = attributions;
+      const isGuess = attribution !== undefined && attribution.confidence < penaltyConfidence;
+      if (
+        execution.result !== undefined &&
+        attribution !== undefined &&
+        this.dependencies.client !== undefined &&
+        this.#mayAsk(run, attribution.agentId) &&
+        (!isGuess || (guesses < maximumGuesses && !this.#clearedAgentIds.has(attribution.agentId)))
+      ) {
+        if (isGuess) guesses += 1;
+        const trace = failureTrace(execution.result);
+        const feedback = `The merged project failed its checks. Fix the cause in the code; do not weaken or remove a check.`;
+        const alsoAsked = others.filter(({ agentId }) => this.#mayAsk(run, agentId));
+        const corrected = await this.#correct(
+          run,
+          integration,
+          new Map([attribution, ...alsoAsked].map((item, index) => [item.agentId, [{
+            check: "Execution verification",
+            detail: trace,
+            feedback: isGuess
+              ? `${feedback} The output does not show whose work is the cause. If yours is not, change nothing.\n${trace}`
+              : index === 0
+                ? `${feedback}\n${trace}`
+                : `${feedback} The output names your files, but another agent looks at it too. If your own work is not the cause, change nothing.\n${trace}`,
+            confidence: item.confidence,
+            optional: isGuess || index > 0,
+          }]])),
+          `The ${execution.backend} execution failed, so its output went back to the responsible agent.`,
+        );
+        if (corrected === undefined) return;
+        integration = corrected;
+        continue;
+      }
+      const part = attribution === undefined ? undefined : await this.#findPassingPart(run, integration, [attribution.requirementId]);
+      const kept = part === undefined
+        ? await this.#keepResult(
+            run,
+            integration,
+            execution.result?.passed !== true ? "unverified" : this.#unresolvedRequirementIds.size > 0 ? "unreviewed" : "verified",
+          )
+        : await this.#keepResult(run, part.integration, "part", part.leftOut);
+      await run.coordinator.transition({
+        reduce: (current) => {
+          const next = projectExecutionResult(current, execution, attribution, this.#unresolvedRequirementIds);
+          return { ...markPassingPart(next, part), evidence: [...next.evidence, kept.evidence].slice(-50) };
+        },
+        events: (current) => [
+          event(current.id, "FILE_CHANGED", kept.summary),
+          ...executionEvents(current.id, execution, this.#unresolvedRequirementIds),
+        ],
+      });
+      await this.#recordExecutionSkillOutcomes(run, execution.result, attribution);
+      return;
     }
-    const integration = await this.#integrateAssignments({
-      task: input.task,
-      workspace: input.workspace,
-      coordinator: input.coordinator,
-      preparedByAgentId: input.preparedByAgentId,
-      results: completedResults(retryResults),
-      baseCommit: input.integration.commitId,
-      projectContext,
+  }
+
+  async #correctSafety(
+    run: Run,
+    integration: IntegratedWorkspace,
+    findings: readonly SafetyFinding[],
+  ): Promise<IntegratedWorkspace | undefined> {
+    const critical = findings.filter((finding) => finding.severity === "critical").map((finding) => finding.detail);
+    const detail = critical.join(" ") || "The safety policy rejected the project.";
+    const owner = this.#suspects(run).find((suspect) => suspect.filesChanged.some((path) => detail.includes(path)));
+    const canCorrect = owner !== undefined &&
+      this.dependencies.client !== undefined &&
+      this.#exhaustedBuilders(run, [owner.agentId]).length === 0;
+    if (canCorrect) {
+      return this.#correct(
+        run,
+        integration,
+        new Map([[owner.agentId, [{
+          check: "Safety gate",
+          detail,
+          feedback: `The safety gate rejected your files. Reach the same goal without this: ${detail}`,
+          confidence: 0.9,
+        }]]]),
+        "The safety gate rejected the project, so its findings went back to the responsible agent.",
+      );
+    }
+    await run.coordinator.transition({
+      reduce: (current) => ({
+        ...block(current, evidence({ check: "Safety gate", outcome: "failed", detail })),
+        safety: { status: "failed", findings: findings.length },
+      }),
+      events: (current) => [
+        event(current.id, "SAFETY_SCAN_FAILED", "The safety gate blocked project execution."),
+        event(current.id, "WORKFLOW_BLOCKED", "The safety gate blocked project execution."),
+      ],
     });
-    return integration === undefined ? { kind: "blocked" } : { kind: "integrated", integration };
+    return undefined;
+  }
+
+  /** Everyone whose work is in the project, latest merge last. */
+  #suspects(run: Run): readonly Suspect[] {
+    const agents = new Map(run.coordinator.current().agents.map((agent) => [agent.id, agent]));
+    return run.buildAssignments
+      .toSorted((left, right) => this.#mergeOrder.indexOf(left.agentId) - this.#mergeOrder.indexOf(right.agentId))
+      .map((assignment) => ({
+        agentId: assignment.agentId,
+        requirementId: assignment.requirement.id,
+        filesChanged: agents.get(assignment.agentId)?.filesChanged ?? [],
+      }));
+  }
+
+  /** When the output points at nobody for certain, those who have not looked at it yet come first. */
+  #blame(run: Run, result: ExecutionResult): readonly Attribution[] {
+    const suspects = this.#suspects(run);
+    const found = attributeExecutionFailures(result, suspects);
+    const confidence = found[0]?.confidence ?? 1;
+    if (confidence >= penaltyConfidence) return found;
+    const open = suspects.filter(({ agentId }) => this.#mayAsk(run, agentId) && !this.#clearedAgentIds.has(agentId));
+    if (open.length === 0) return found;
+    return attributeExecutionFailures(result, open).map((item) => ({ ...item, confidence: Math.min(item.confidence, confidence) }));
+  }
+
+  #mayAsk(run: Run, agentId: string): boolean {
+    return this.#exhaustedBuilders(run, [agentId]).length === 0;
+  }
+
+  async #execute(
+    run: Run,
+    integration: IntegratedWorkspace,
+    expectedPlan: "package" | "static-site",
+  ): Promise<ProjectExecution> {
+    return this.dependencies.executor.execute({
+      taskId: run.coordinator.current().id,
+      integrationCommit: integration.commitId,
+      workspace: integration.workspace,
+      expectedPlan,
+      signal: this.#signal,
+      shouldContinue: () => this.dependencies.isExecutionPermitted(),
+      onExecutionStarted: async ({ backend, executionId, detectedPort }) => {
+        await run.coordinator.transition({
+          reduce: (current) => ({
+            ...current,
+            sandbox: { status: "running", buildId: executionId, detectedPort },
+          }),
+          events: (current) => executionStartedEvents(current.id, backend, executionId),
+        });
+      },
+    });
+  }
+
+  /**
+   * One requirement that cannot be finished must not cost the operator everything the other
+   * agents did finish. The part that passes the checks is kept, or else everything that was
+   * merged, unless the safety gate objects to it.
+   */
+  async #keepPartialResult(run: Run, failures: readonly FailedAssignment[] = []): Promise<void> {
+    const merged = this.#merged;
+    if (merged === undefined || this.#result !== undefined) return;
+    const part = failures.length === 0
+      ? undefined
+      : await this.#findPassingPart(run, merged, failures.map((failure) => failure.requirementId));
+    if (part === undefined) {
+      await this.dependencies.workspaces.resetIntegration(run.workspace, merged.commitId);
+      if (!(await this.#isSafe(run, merged))) return;
+    }
+    const kept = part === undefined
+      ? await this.#keepResult(run, merged, "unfinished")
+      : await this.#keepResult(run, part.integration, "part", part.leftOut);
+    await run.coordinator.transition({
+      reduce: (current) => ({ ...markPassingPart(current, part), evidence: [...current.evidence, kept.evidence].slice(-50) }),
+      events: (current) => [event(current.id, "FILE_CHANGED", kept.summary)],
+    });
+  }
+
+  async #isSafe(run: Run, integration: IntegratedWorkspace): Promise<boolean> {
+    const safety = this.#project === "existing"
+      ? await scanChangedFiles(
+          integration.workspace,
+          await this.dependencies.workspaces.changedSinceBase(run.workspace, integration.commitId),
+        )
+      : await scanWorkspace(integration.workspace);
+    return safety.passed;
+  }
+
+  /**
+   * Leaves out the failed requirements and whatever depends on them, then runs the checks on
+   * the rest. This costs no model call, and only checks that pass count as an answer.
+   */
+  async #findPassingPart(
+    run: Run,
+    integration: IntegratedWorkspace,
+    failedRequirementIds: readonly string[],
+  ): Promise<PassingPart | undefined> {
+    if (this.#project !== "existing" || this.dependencies.executor.runsChecks !== true) return undefined;
+    const leftOut = new Set(failedRequirementIds);
+    for (let round = 1; round <= maximumPartRounds; round += 1) {
+      addDependents(leftOut, run.dependsOn);
+      if (run.buildAssignments.every(({ requirement }) => leftOut.has(requirement.id))) return undefined;
+      const rest = await this.dependencies.workspaces.withoutAssignments({
+        task: run.workspace,
+        commitId: integration.commitId,
+        assignmentIds: run.buildAssignments.filter(({ requirement }) => leftOut.has(requirement.id)).map(({ agentId }) => agentId),
+      });
+      if (rest === undefined || !(await this.#isSafe(run, rest))) return undefined;
+      const { result } = await this.#execute(run, rest, "package");
+      if (result === undefined) return undefined;
+      if (result.passed) {
+        const kept = run.buildAssignments
+          .map(({ requirement }) => requirement.id)
+          .filter((id) => !leftOut.has(id) && !this.#unresolvedRequirementIds.has(id));
+        return { integration: rest, kept: new Set(kept), leftOut };
+      }
+      const next = attributeExecutionFailures(result, this.#suspects(run).filter(({ requirementId }) => !leftOut.has(requirementId)))[0];
+      if (next === undefined || next.confidence < penaltyConfidence) return undefined;
+      leftOut.add(next.requirementId);
+    }
+    return undefined;
+  }
+
+  /** Work is never thrown away: a failed result is kept under a name that says so. */
+  async #keepResult(
+    run: Run,
+    integration: IntegratedWorkspace,
+    state: "verified" | "unreviewed" | "unverified" | "unfinished" | "part",
+    leftOut: ReadonlySet<string> = new Set(),
+  ): Promise<{ readonly evidence: EngineeringEvidence; readonly summary: string }> {
+    const complete = state === "verified";
+    if (this.#project === "generated") {
+      const archive = await this.dependencies.workspaces.archiveIntegration(integration.workspace);
+      this.#result = { kind: "directory", directory: archive.directory, complete };
+      return {
+        evidence: evidence({
+          check: "Generated source archive",
+          outcome: "passed",
+          detail: `Saved the ${complete ? "integrated" : state} source to ${archive.directory}.`,
+        }),
+        summary: `Saved the ${complete ? "generated" : state} source to execution folder ${archive.slot}.`,
+      };
+    }
+    const delivery = await this.dependencies.workspaces.deliver({
+      task: run.workspace,
+      commitId: integration.commitId,
+      branch: `sisyphus/${run.task.operation.id}${complete ? "" : "-needs-attention"}`,
+      summary: run.task.operation.requestSummary,
+    });
+    this.#result = {
+      kind: "branch",
+      branch: delivery.branch,
+      complete,
+      ...(state === "part" ? { leftOut: [...leftOut].toSorted() } : {}),
+    };
+    const detail = state === "part"
+      ? `Added the part that passes every check to the target repository as branch ${delivery.branch}. It leaves out ${[...leftOut].toSorted().join(", ")}.`
+      : `Added the ${state} result to the target repository as branch ${delivery.branch}.`;
+    return {
+      evidence: evidence({ check: "Delivery branch", outcome: "passed", detail }),
+      summary: `${detail} The working tree was not changed.`,
+    };
   }
 
   async #recordReviewWarning(input: {
@@ -763,185 +1112,242 @@ export class WorkforceExecution {
   }
 
   async #runAssignment(input: {
-    readonly task: LeasedEngineeringTask;
-    readonly workspace: TaskWorkspace;
-    readonly coordinator: TaskOperationCoordinator;
+    readonly run: Run;
     readonly assignment: PreparedAssignment;
-    readonly baseCommit?: string;
-    readonly projectContext?: readonly { readonly path: string; readonly content: string }[];
+    readonly baseCommit?: string | undefined;
+    readonly projectContext?: readonly ProjectContextFile[] | undefined;
     readonly reviewableRequirements?: readonly EngineeringRequirement[];
     readonly startAttempt?: number;
     readonly feedback?: string;
+    readonly mayLeaveUnchanged?: boolean;
   }): Promise<AssignmentResult> {
-    if (this.dependencies.executor.backend === "local-static") {
-      return this.#runLocalStaticAssignment(input);
-    }
+    const client = this.dependencies.client;
+    if (client === undefined) return this.#runLocalStaticAssignment(input);
+    const { run, assignment } = input;
+    const { coordinator, task } = run;
     const startedAt = Date.now();
+    const readAgent = (): EngineeringAgentSummary => {
+      const agent = coordinator.current().agents.find((candidate) => candidate.id === assignment.agentId);
+      if (agent === undefined) throw new Error("The assignment agent is no longer present in the operation snapshot.");
+      return agent;
+    };
     let feedback = input.feedback;
-    const initiallyAssigned = input.coordinator.current().agents.find((agent) => agent.id === input.assignment.agentId);
-    if (initiallyAssigned === undefined) {
-      throw new Error("The assignment agent is no longer present in the operation snapshot.");
-    }
-    const firstAttempt = input.startAttempt ?? initiallyAssigned.iteration;
-    for (let attempt = firstAttempt; attempt <= 3; attempt += 1) {
-      const useFallbackModel =
-        attempt === 3 &&
-        this.#openRouter().hasFallbackModel({
-          modelTier: input.task.modelTier,
-          role: input.assignment.role,
-        });
-      const currentAgent = input.coordinator.current().agents.find((agent) => agent.id === input.assignment.agentId) ?? initiallyAssigned;
+    let rejectedDigest: string | undefined;
+    let repeated = false;
+    for (let attempt = input.startAttempt ?? 1; attempt <= maximumAttempts; attempt += 1) {
+      // The last attempt, or an agent that repeats itself, gets a different model or CLI.
+      const reassigned =
+        (attempt === maximumAttempts || repeated) &&
+        client.hasFallbackModel({ modelTier: task.modelTier, role: assignment.role });
       const workingAgent: EngineeringAgentSummary = {
-        ...currentAgent,
-        model: this.#openRouter().modelForRole({
-          modelTier: input.task.modelTier,
-          role: currentAgent.role,
-          reassigned: useFallbackModel,
-        }),
+        ...readAgent(),
+        model: this.#modelFor(task, assignment.role, reassigned),
         iteration: attempt,
         status: "working",
-        activity: input.assignment.phase === "review" ? "reviewing-failure" : "editing-files",
+        activity: assignment.phase === "review" ? "reviewing-failure" : "editing-files",
         activityDetail:
-          input.assignment.phase === "review"
-            ? `Reviewing the integrated project for ${input.assignment.requirement.id}.`
-            : `Working on ${input.assignment.requirement.id} in an isolated branch.`,
+          assignment.phase === "review"
+            ? `Reviewing the integrated project for ${assignment.requirement.id}.`
+            : `Working on ${assignment.requirement.id} in an isolated branch.`,
         updatedAt: new Date().toISOString(),
       };
-      await input.coordinator.transition({
+      await coordinator.transition({
         reduce: (current) => ({ ...replaceAgent(current, workingAgent), status: "working" }),
         events: (current) => [
-          ...(useFallbackModel
-            ? [event(current.id, "AGENT_REASSIGNED", `${workingAgent.role} moved to its configured fallback model for the final attempt.`)]
+          ...(reassigned
+            ? [event(current.id, "AGENT_REASSIGNED", `${workingAgent.role} moved to ${workingAgent.model} for this attempt.`)]
             : []),
-          event(current.id, "AGENT_STARTED", `${workingAgent.role} started iteration ${attempt} for ${input.assignment.requirement.id}.`),
+          event(current.id, "AGENT_STARTED", `${workingAgent.role} started iteration ${attempt} for ${assignment.requirement.id}.`),
         ],
       });
+      let checkout: AgentCheckout | undefined;
       try {
-        await this.#assertExecutionPermitted();
-        const proposal = await this.#openRouter().proposePatch({
-          request: input.task.request,
-          modelTier: input.task.modelTier,
-          requirement: input.assignment.requirement,
-          role: workingAgent.role,
-          iteration: attempt,
-          skills: input.assignment.skills,
-          ...(feedback === undefined ? {} : { feedback }),
-          ...(input.projectContext === undefined ? {} : { projectContext: input.projectContext }),
-          ...(input.reviewableRequirements === undefined
-            ? {}
-            : { reviewableRequirements: input.reviewableRequirements }),
-          ...(useFallbackModel ? { reassigned: true } : {}),
+        const answer = await withInfrastructureRetry({
+          signal: this.#signal,
+          ...(this.dependencies.limits.backoff === undefined ? {} : { policy: this.dependencies.limits.backoff }),
+          operation: async (): Promise<ProposalResult> => {
+            this.#assertBudget();
+            await this.#assertExecutionPermitted();
+            // A retry after an outage starts from a clean copy, never from half-finished edits.
+            await checkout?.dispose();
+            checkout = client.needsCheckout
+              ? await this.dependencies.workspaces.openAgentCheckout({ task: run.workspace, baseCommit: input.baseCommit })
+              : undefined;
+            return this.#charge(client.proposePatch({
+              request: task.request,
+              modelTier: task.modelTier,
+              project: this.#project,
+              requirement: assignment.requirement,
+              role: assignment.role,
+              iteration: attempt,
+              skills: assignment.skills,
+              checkout,
+              signal: this.#signal,
+              ...(feedback === undefined ? {} : { feedback }),
+              ...(input.projectContext === undefined ? {} : { projectContext: input.projectContext }),
+              ...(input.reviewableRequirements === undefined ? {} : { reviewableRequirements: input.reviewableRequirements }),
+              ...(reassigned ? { reassigned: true } : {}),
+            }));
+          },
+          onRetry: async (failure, delayMs) => {
+            await coordinator.transition({
+              reduce: (current) =>
+                replaceAgent(current, {
+                  ...readAgent(),
+                  activityDetail: `${delayMs === 0 ? "Moving to another agent" : `Waiting ${Math.ceil(delayMs / 1_000)} s`} after a provider problem (${failure.reason}). This does not use an attempt.`,
+                  updatedAt: new Date().toISOString(),
+                }),
+              events: [],
+            });
+          },
         });
-        const policyFailures = validateProposalPolicy({
-          role: workingAgent.role,
-          proposal: proposal.proposal,
-          productContract: deriveProductContract(input.task.request),
-        });
-        if (policyFailures.length > 0) {
-          throw new Error(policyFailures.join(" "));
+        const digest = proposalDigest(answer.proposal);
+        if (digest === rejectedDigest) {
+          throw new RepeatedProposalError(feedback ?? "The same change was already rejected.");
         }
-        const verificationFailures = validateReviewVerification({
-          phase: input.assignment.phase,
-          verification: proposal.proposal.verification,
-          reviewableRequirements: input.reviewableRequirements ?? [],
-        });
-        if (verificationFailures.length > 0) {
-          throw new Error(verificationFailures.join(" "));
-        }
+        rejectedDigest = digest;
+        const rejections = [
+          ...validateProposalPolicy({
+            role: assignment.role,
+            proposal: answer.proposal,
+            productContract: this.#project === "existing" ? undefined : deriveProductContract(task.request),
+            project: this.#project,
+            ...(answer.change === undefined ? {} : { changedPaths: [...answer.change.changedPaths, ...answer.change.deletedPaths] }),
+          }),
+          ...validateReviewVerification({
+            phase: assignment.phase,
+            verification: answer.proposal.verification,
+            reviewableRequirements: input.reviewableRequirements ?? [],
+          }),
+        ];
+        if (rejections.length > 0) throw new Error(rejections.join(" "));
         const change = await this.dependencies.workspaces.applyAgentProposal({
-          task: input.workspace,
-          assignmentId: workingAgent.id,
-          role: workingAgent.role,
+          task: run.workspace,
+          assignmentId: assignment.agentId,
+          role: assignment.role,
           iteration: attempt,
-          proposal: proposal.proposal,
+          proposal: answer.proposal,
           ...(input.baseCommit === undefined ? {} : { baseCommit: input.baseCommit }),
+          ...(answer.change === undefined || checkout === undefined
+            ? {}
+            : {
+                checkout: {
+                  directory: (checkout as AgentCheckout).directory,
+                  commitId: answer.change.commitId,
+                  changedPaths: [...answer.change.changedPaths, ...answer.change.deletedPaths],
+                },
+              }),
         });
         const completedAgent: EngineeringAgentSummary = {
           ...workingAgent,
-          model: proposal.model,
+          model: answer.model,
           branch: change.branch,
           status: "completed",
-          activity: proposal.proposal.safeActivity,
-          activityDetail: proposal.proposal.safeActivityDetail,
-          filesChanged: [...change.filesChanged],
+          activity: answer.proposal.safeActivity,
+          activityDetail: answer.proposal.safeActivityDetail,
+          // A correction adds to the agent's earlier files. Blame needs all of them.
+          filesChanged: [...new Set([...change.filesChanged, ...workingAgent.filesChanged])].slice(0, 200),
           commitId: change.commitId,
           updatedAt: new Date().toISOString(),
         };
-        await input.coordinator.transition({
+        await coordinator.transition({
           reduce: (current) => replaceAgent(current, completedAgent),
           events: (current) => [
-            event(current.id, "FILE_CHANGED", `${completedAgent.role} committed ${change.filesChanged.length} changed files for ${input.assignment.requirement.id}.`),
+            event(current.id, "FILE_CHANGED", `${completedAgent.role} committed ${change.filesChanged.length} changed files for ${assignment.requirement.id}.`),
             event(current.id, "AGENT_COMPLETED", `${completedAgent.role} completed its isolated assignment.`),
           ],
         });
         return {
           kind: "completed",
-          agentId: completedAgent.id,
+          agentId: assignment.agentId,
           branch: change.branch,
-          ...(proposal.proposal.verification === undefined
-            ? {}
-            : { verification: proposal.proposal.verification }),
+          ...(answer.proposal.verification === undefined ? {} : { verification: answer.proposal.verification }),
         };
       } catch (error: unknown) {
-        const message = error instanceof Error ? error.message.slice(0, 300) : "The agent did not return an accepted file proposal.";
-        const failedAgent = input.coordinator.current().agents.find((agent) => agent.id === input.assignment.agentId) ?? workingAgent;
-        const finalAttempt = attempt === 3;
-        await input.coordinator.transition({
+        // Stopping, or running out of budget, ends the task. It is not something the agent did wrong.
+        if (this.#signal.aborted || error instanceof EngineeringExecutionStoppedError || error instanceof TokenBudgetExceededError) {
+          throw error;
+        }
+        if (input.mayLeaveUnchanged === true && error instanceof UnchangedWorkError) {
+          const agent: EngineeringAgentSummary = {
+            ...readAgent(),
+            status: "completed",
+            activity: "waiting-for-integration",
+            activityDetail: "Looked at the failed check and found nothing to change in its own work.",
+            updatedAt: new Date().toISOString(),
+          };
+          await coordinator.transition({
+            reduce: (current) => replaceAgent(current, agent),
+            events: (current) => [event(current.id, "AGENT_COMPLETED", `${agent.role} found nothing to change for the failed check.`)],
+          });
+          return { kind: "unchanged", agentId: assignment.agentId };
+        }
+        const infrastructure = error instanceof AgentInfrastructureError;
+        const crashed = error instanceof AgentCrashError;
+        const message = (error instanceof Error ? error.message : "The agent did not return an accepted change.").slice(0, 2_000);
+        const finalAttempt = infrastructure || attempt === maximumAttempts;
+        repeated = error instanceof RepeatedProposalError;
+        const failedAgent: EngineeringAgentSummary = {
+          ...readAgent(),
+          iteration: attempt,
+          status: finalAttempt ? "failed" : "retrying",
+          activity: infrastructure ? "blocked-by-configuration" : "preparing-retry",
+          activityDetail: infrastructure
+            ? "The agent could not be reached. Its work was not judged."
+            : finalAttempt
+              ? "The three-attempt limit was reached."
+              : "Preparing targeted corrective feedback.",
+          updatedAt: new Date().toISOString(),
+        };
+        await coordinator.transition({
           reduce: (current) => ({
-            ...replaceAgent(current, {
-              ...failedAgent,
-              iteration: attempt,
-              status: finalAttempt ? "failed" : "retrying",
-              activity: "preparing-retry",
-              activityDetail: finalAttempt ? "The three-attempt limit was reached." : "Preparing targeted corrective feedback.",
-              updatedAt: new Date().toISOString(),
-            }),
+            ...replaceAgent(current, failedAgent),
             status: finalAttempt ? current.status : "retrying",
           }),
           events: (current) =>
-            finalAttempt
-              ? [event(current.id, "FAILURE_ATTRIBUTED", `${failedAgent.role} exhausted the targeted attempt limit for ${input.assignment.requirement.id}.`)]
-              : [
-                  event(current.id, "FEEDBACK_GENERATED", `Sisyphus generated focused feedback for ${input.assignment.requirement.id}: ${message}`),
-                  event(current.id, "AGENT_RETRYING", `${failedAgent.role} is retrying only ${input.assignment.requirement.id}.`),
-                ],
+            infrastructure
+              ? [event(current.id, "FAILURE_ATTRIBUTED", `${assignment.role} could not run: ${message}`)]
+              : finalAttempt
+                ? [event(current.id, "FAILURE_ATTRIBUTED", `${assignment.role} exhausted the targeted attempt limit for ${assignment.requirement.id}.`)]
+                : [
+                    event(current.id, "FEEDBACK_GENERATED", `Sisyphus generated focused feedback for ${assignment.requirement.id}: ${message}`),
+                    event(current.id, "AGENT_RETRYING", `${assignment.role} is retrying only ${assignment.requirement.id}.`),
+                  ],
         });
+        if (infrastructure || (crashed && finalAttempt)) {
+          return { kind: "failed", agentId: assignment.agentId, message, penalize: false };
+        }
         if (finalAttempt) {
-          await this.dependencies.recordSkillOutcome({
-            task: input.task,
-            agent: {
-              ...failedAgent,
-              iteration: attempt,
-              status: "failed",
-              activity: "preparing-retry",
-              activityDetail: "The three-attempt limit was reached.",
-            },
-            requirementId: input.assignment.requirement.id,
-            skills: input.assignment.skills,
+          await this.#recordSkillOutcome({
+            task,
+            agent: failedAgent,
+            requirementId: assignment.requirement.id,
+            skills: assignment.skills,
             outcome: "failed",
             durationMs: Date.now() - startedAt,
-            evidence: message,
+            evidence: message.slice(0, 1_000),
             score: rejectedBeforeSandboxScore(),
           });
-          return { kind: "failed", agentId: input.assignment.agentId, message };
+          return { kind: "failed", agentId: assignment.agentId, message, penalize: true };
         }
-        feedback = message;
+        // The next attempt cannot fix a crash of the program that ran this one.
+        if (!crashed) feedback = message;
+      } finally {
+        await (checkout as AgentCheckout | undefined)?.dispose();
       }
     }
-    return { kind: "failed", agentId: input.assignment.agentId, message: "The assignment did not produce a result." };
+    return { kind: "failed", agentId: assignment.agentId, message: "No attempt was left for this assignment.", penalize: false };
   }
 
   async #runLocalStaticAssignment(input: {
-    readonly task: LeasedEngineeringTask;
-    readonly workspace: TaskWorkspace;
-    readonly coordinator: TaskOperationCoordinator;
+    readonly run: Run;
     readonly assignment: PreparedAssignment;
-    readonly baseCommit?: string;
-    readonly projectContext?: readonly { readonly path: string; readonly content: string }[];
+    readonly baseCommit?: string | undefined;
+    readonly projectContext?: readonly ProjectContextFile[] | undefined;
     readonly reviewableRequirements?: readonly EngineeringRequirement[];
   }): Promise<AssignmentResult> {
     await this.#assertExecutionPermitted();
-    const currentAgent = input.coordinator.current().agents.find((agent) => agent.id === input.assignment.agentId);
+    const currentAgent = input.run.coordinator.current().agents.find((agent) => agent.id === input.assignment.agentId);
     if (currentAgent === undefined) {
       throw new Error("The local static assignment agent is no longer present in the operation snapshot.");
     }
@@ -957,7 +1363,7 @@ export class WorkforceExecution {
           : `Preparing a browser-only implementation for ${input.assignment.requirement.id}.`,
       updatedAt: new Date().toISOString(),
     };
-    await input.coordinator.transition({
+    await input.run.coordinator.transition({
       reduce: (current) => ({ ...replaceAgent(current, workingAgent), status: "working" }),
       events: (current) => [
         event(
@@ -971,25 +1377,25 @@ export class WorkforceExecution {
     });
     const proposal = input.assignment.phase === "review"
       ? createLocalStaticFallbackReviewProposal({
-          request: input.task.request,
+          request: input.run.task.request,
           requirement: input.assignment.requirement,
           role: workingAgent.role,
           projectContext: input.projectContext ?? [],
           reviewableRequirements: input.reviewableRequirements ?? [],
         })
       : createLocalStaticFallbackProposal({
-          request: input.task.request,
+          request: input.run.task.request,
           requirement: input.assignment.requirement,
           iteration: workingAgent.iteration,
         });
     const policyFailures = validateProposalPolicy({
       role: workingAgent.role,
       proposal,
-      productContract: deriveProductContract(input.task.request),
+      productContract: deriveProductContract(input.run.task.request),
     });
     if (policyFailures.length > 0) throw new Error(policyFailures.join(" "));
     const change = await this.dependencies.workspaces.applyAgentProposal({
-      task: input.workspace,
+      task: input.run.workspace,
       assignmentId: workingAgent.id,
       role: workingAgent.role,
       iteration: workingAgent.iteration,
@@ -1006,7 +1412,7 @@ export class WorkforceExecution {
       commitId: change.commitId,
       updatedAt: new Date().toISOString(),
     };
-    await input.coordinator.transition({
+    await input.run.coordinator.transition({
       reduce: (current) => replaceAgent(current, completedAgent),
       events: (current) => [
         event(
@@ -1029,236 +1435,334 @@ export class WorkforceExecution {
     };
   }
 
-  #openRouter(): OpenRouterClient {
-    const client = this.dependencies.openRouter;
-    if (client === undefined) {
-      throw new Error("OpenRouter is required for AWS sandbox execution.");
-    }
-    return client;
+  #modelFor(task: LeasedEngineeringTask, role: string, reassigned = false): string {
+    return this.dependencies.client?.modelForRole({ modelTier: task.modelTier, role, reassigned }) ?? "local-static-fallback";
   }
 
+  /** Merges the branches in order. After a conflict, only the agent whose branch did not fit does its work again. */
   async #integrateAssignments(input: {
-    readonly task: LeasedEngineeringTask;
-    readonly workspace: TaskWorkspace;
-    readonly coordinator: TaskOperationCoordinator;
-    readonly preparedByAgentId: ReadonlyMap<string, PreparedAssignment>;
-    readonly results: readonly Extract<AssignmentResult, { readonly kind: "completed" }>[];
-    readonly baseCommit?: string;
-    readonly projectContext?: readonly { readonly path: string; readonly content: string }[];
-  }): Promise<IntegratedWorkspace | undefined> {
+    readonly run: Run;
+    readonly results: readonly CompletedAssignment[];
+    readonly baseCommit?: string | undefined;
+  }): Promise<IntegrationResult> {
     let baseCommit = input.baseCommit;
     let pending = [...input.results];
-    while (pending.length > 0) {
-      await input.coordinator.transition({
-        reduce: (current) => ({ ...current, status: "integrating" }),
-        events: (current) => [
-          event(current.id, "INTEGRATION_STARTED", "Sisyphus began merging specialist branches into an isolated integration workspace."),
-        ],
-      });
-      const integration = await this.dependencies.workspaces.integrate({
-        task: input.workspace,
-        branches: pending.map((result) => result.branch),
-        ...(baseCommit === undefined ? {} : { baseCommit }),
-      });
-      if (integration.kind === "integrated") {
-        return { workspace: integration.workspace, commitId: integration.commitId };
-      }
-      const conflictIndex = pending.findIndex((result) => result.branch === integration.branch);
-      const result = conflictIndex < 0 ? undefined : pending[conflictIndex];
-      const prepared = result === undefined ? undefined : input.preparedByAgentId.get(result.agentId);
-      const agent = result === undefined
-        ? undefined
-        : input.coordinator.current().agents.find((candidate) => candidate.id === result.agentId);
-      const detail = `Git reported a merge conflict in ${integration.conflictingFiles.join(", ") || "an overlapping file"}. ${integration.detail}`;
-      if (result === undefined || prepared === undefined || agent === undefined || agent.iteration >= 3) {
-        await this.#blockAssignments({
-          task: input.task,
-          coordinator: input.coordinator,
-          preparedByAgentId: input.preparedByAgentId,
-          failures: [
-            {
-              agentId: agent?.id ?? "unknown-agent",
-              requirementId: prepared?.requirement.id ?? "integration",
-              message: detail,
-              check: "Integration conflict",
-              confidence: agent === undefined ? null : 0.95,
-            },
-          ],
-        });
-        return undefined;
-      }
-      await input.coordinator.transition({
-        reduce: (current) => ({
-          ...replaceAgent(current, {
-            ...agent,
-            status: "retrying",
-            activity: "resolving-conflict",
-            activityDetail: `Resolving an integration conflict in ${integration.conflictingFiles.join(", ") || "the shared workspace"}.`,
-            updatedAt: new Date().toISOString(),
-          }),
-          status: "retrying",
-          evidence: [
-            ...current.evidence,
-            evidence({
-              check: "Integration conflict",
-              outcome: "failed",
-              detail,
-              requirementId: prepared.requirement.id,
-              primaryAgentId: agent.id,
-              confidence: 0.95,
-            }),
-          ].slice(-50),
-        }),
-        events: (current) => [
-          event(current.id, "INTEGRATION_CONFLICT", `The integration workspace found a real Git conflict in ${integration.conflictingFiles.join(", ") || "an overlapping file"}.`),
-          event(current.id, "FAILURE_ATTRIBUTED", `Sisyphus traced the conflict to ${agent.role}'s branch and changed-file evidence.`),
-          event(current.id, "FEEDBACK_GENERATED", `Sisyphus generated scoped conflict feedback for ${prepared.requirement.id}.`),
-          event(current.id, "AGENT_RETRYING", `${agent.role} is retrying only the conflicting requirement on the integration base.`),
-        ],
-      });
-      const retried = await this.#runAssignment({
-        task: input.task,
-        workspace: input.workspace,
-        coordinator: input.coordinator,
-        assignment: prepared,
-        baseCommit: integration.baseCommit,
-        startAttempt: agent.iteration + 1,
-        feedback: `${detail} Do not modify the conflicting file. Preserve accepted work already present in the integration base and stay within your specialist ownership boundary.`,
-        ...(input.projectContext === undefined ? {} : { projectContext: input.projectContext }),
-      });
-      if (retried.kind === "failed") {
-        await this.#blockAssignments({
-          task: input.task,
-          coordinator: input.coordinator,
-          preparedByAgentId: input.preparedByAgentId,
-          failures: [
-            {
-              agentId: retried.agentId,
-              requirementId: prepared.requirement.id,
-              message: retried.message,
-              check: "Integration conflict correction",
-              confidence: 0.95,
-            },
-          ],
-        });
-        return undefined;
-      }
-      baseCommit = integration.baseCommit;
-      pending = [retried, ...pending.slice(conflictIndex + 1)];
+    for (;;) {
+      const outcome = await this.#merge(input.run, pending, baseCommit);
+      if (outcome.kind === "integrated") return outcome;
+      const redone = await this.#redoAfterConflict(input.run, outcome);
+      if (redone.kind === "failed") return redone;
+      baseCommit = outcome.baseCommit;
+      pending = [redone.result, ...pending.slice(pending.indexOf(outcome.result) + 1)];
     }
-    throw new Error("The integration stage completed without any branches to merge.");
   }
 
-  async #blockAssignments(input: {
-    readonly task: LeasedEngineeringTask;
-    readonly coordinator: TaskOperationCoordinator;
-    readonly preparedByAgentId: ReadonlyMap<string, PreparedAssignment>;
-    readonly failures: readonly FailedAssignment[];
-  }): Promise<void> {
-    const failureByAgentId = new Map(input.failures.map((failure) => [failure.agentId, failure]));
-    await input.coordinator.transition({
+  async #merge(
+    run: Run,
+    pending: readonly CompletedAssignment[],
+    baseCommit: string | undefined,
+  ): Promise<{ readonly kind: "integrated"; readonly integration: IntegratedWorkspace } | MergeConflict> {
+    await run.coordinator.transition({
+      reduce: (current) => ({ ...current, status: "integrating" }),
+      events: (current) => [
+        event(current.id, "INTEGRATION_STARTED", "Sisyphus began merging specialist branches into an isolated integration workspace."),
+      ],
+    });
+    const integration = await this.dependencies.workspaces.integrate({
+      task: run.workspace,
+      branches: pending.map((result) => result.branch),
+      ...(baseCommit === undefined ? {} : { baseCommit }),
+      combineAdditions: this.dependencies.executor.runsChecks === true,
+    });
+    if (integration.kind === "integrated") {
+      const { combinedFiles } = integration;
+      if (combinedFiles.length > 0) {
+        await run.coordinator.transition({
+          reduce: (current) => current,
+          events: (current) => [
+            event(current.id, "FILE_CHANGED", `More than one agent added lines at the same place in ${combinedFiles.join(", ")}. Sisyphus kept them all, and the checks run on the result.`),
+          ],
+        });
+      }
+      for (const { agentId } of pending) {
+        const earlier = this.#mergeOrder.indexOf(agentId);
+        if (earlier >= 0) this.#mergeOrder.splice(earlier, 1);
+        this.#mergeOrder.push(agentId);
+      }
+      this.#merged = { workspace: integration.workspace, commitId: integration.commitId };
+      return { kind: "integrated", integration: this.#merged };
+    }
+    const result = pending.find((candidate) => candidate.branch === integration.branch);
+    const prepared = result === undefined ? undefined : run.preparedByAgentId.get(result.agentId);
+    if (result === undefined || prepared === undefined) {
+      throw new Error(`A merge conflict in ${integration.conflictingFiles.join(", ")} could not be matched to an agent.`);
+    }
+    return {
+      kind: "conflict",
+      result,
+      prepared,
+      baseCommit: integration.baseCommit,
+      detail: integration.detail,
+      files: integration.conflictingFiles.join(", "),
+      // Read now: the integration folder moves on as soon as the next branch is merged.
+      projectContext: await this.#contextFor(
+        run,
+        { workspace: integration.workspace, commitId: integration.baseCommit },
+        prepared,
+        integration.conflictingFiles,
+      ),
+    };
+  }
+
+  async #redoAfterConflict(
+    run: Run,
+    conflict: MergeConflict,
+  ): Promise<
+    | { readonly kind: "completed"; readonly result: CompletedAssignment }
+    | { readonly kind: "failed"; readonly failures: readonly FailedAssignment[] }
+  > {
+    const { prepared, files, detail } = conflict;
+    const agent = run.coordinator.current().agents.find((candidate) => candidate.id === prepared.agentId);
+    if (agent === undefined) throw new Error(`A merge conflict in ${files} could not be matched to an agent.`);
+    if (agent.iteration >= maximumAttempts) {
+      return {
+        kind: "failed",
+        failures: [{
+          agentId: agent.id,
+          requirementId: prepared.requirement.id,
+          message: detail,
+          check: "Integration conflict",
+          confidence: 0.95,
+          // Two agents touched the same lines. That is a planning problem, not a skill problem.
+          penalize: false,
+        }],
+      };
+    }
+    await run.coordinator.transition({
+      reduce: (current) => ({
+        ...replaceAgent(current, {
+          ...agent,
+          status: "retrying",
+          activity: "resolving-conflict",
+          activityDetail: `Resolving an integration conflict in ${files}.`,
+          updatedAt: new Date().toISOString(),
+        }),
+        status: "retrying",
+        evidence: [
+          ...current.evidence,
+          evidence({
+            check: "Integration conflict",
+            outcome: "failed",
+            detail,
+            requirementId: prepared.requirement.id,
+            primaryAgentId: agent.id,
+            confidence: 0.95,
+          }),
+        ].slice(-50),
+      }),
+      events: (current) => [
+        event(current.id, "INTEGRATION_CONFLICT", `The integration workspace found a real Git conflict in ${files}.`),
+        event(current.id, "FEEDBACK_GENERATED", `Sisyphus generated scoped conflict feedback for ${prepared.requirement.id}.`),
+        event(current.id, "AGENT_RETRYING", `${agent.role} is redoing only ${prepared.requirement.id} on top of the merged work.`),
+      ],
+    });
+    const retried = await this.#runAssignment({
+      run,
+      assignment: prepared,
+      baseCommit: conflict.baseCommit,
+      startAttempt: agent.iteration + 1,
+      projectContext: conflict.projectContext,
+      feedback: `Your change could not be merged. ${detail}\nYou now start from the merged project, which already contains the other agent's version of ${files}. Keep their work and add what ${prepared.requirement.id} needs to it.`,
+    });
+    return retried.kind !== "completed"
+      ? { kind: "failed", failures: failuresFromResults([retried], run.preparedByAgentId) }
+      : { kind: "completed", result: retried };
+  }
+
+  async #blockAssignments(run: Run, failures: readonly FailedAssignment[]): Promise<void> {
+    const failureByAgentId = new Map(failures.map((failure) => [failure.agentId, failure]));
+    await run.coordinator.transition({
       reduce: (current) => ({
         ...current,
         status: "blocked",
+        requirements: current.requirements.map((requirement) => {
+          const failure = failures.find((candidate) => candidate.requirementId === requirement.id);
+          return failure === undefined
+            ? requirement
+            : { ...requirement, status: failure.penalize ? "failed" as const : "blocked" as const };
+        }),
         agents: current.agents.map((agent) => {
           const failure = failureByAgentId.get(agent.id);
-          return failure === undefined
-            ? agent
-            : { ...agent, status: "failed", score: rejectedBeforeSandboxScore(), updatedAt: new Date().toISOString() };
+          if (failure === undefined) return agent;
+          return {
+            ...agent,
+            status: failure.penalize ? "failed" as const : "blocked" as const,
+            score: failure.penalize ? rejectedBeforeSandboxScore() : agent.score,
+            updatedAt: new Date().toISOString(),
+          };
         }),
         evidence: [
           ...current.evidence,
-          ...input.failures.map((failure) =>
+          ...failures.map((failure) =>
             evidence({
               check: failure.check,
-              outcome: "failed",
+              outcome: failure.penalize ? "failed" : "blocked",
               detail: failure.message,
               requirementId: failure.requirementId,
-              primaryAgentId: failureByAgentId.has(failure.agentId) ? failure.agentId : null,
+              primaryAgentId: failure.agentId,
               confidence: failure.confidence,
             }),
           ),
         ].slice(-50),
       }),
       events: (current) => [
-        ...input.failures.flatMap((failure) => [
-          event(current.id, "FAILURE_ATTRIBUTED", `The failed requirement ${failure.requirementId} was traced to its responsible assignment.`),
-          event(current.id, "SCORE_UPDATED", "Sisyphus updated the responsible agent score from execution evidence."),
-        ]),
-        event(current.id, "WORKFLOW_BLOCKED", "The project needs attention after exhausting targeted recovery for an affected requirement."),
+        ...failures.map((failure) =>
+          event(current.id, "FAILURE_ATTRIBUTED", `${failure.requirementId} stopped the task (${failure.check}): ${failure.message}`),
+        ),
+        event(current.id, "WORKFLOW_BLOCKED", "The project needs attention after targeted recovery did not finish every requirement."),
       ],
     });
     await Promise.all(
-      input.failures.map(async (failure) => {
-        const prepared = input.preparedByAgentId.get(failure.agentId);
-        const agent = input.coordinator.current().agents.find((candidate) => candidate.id === failure.agentId);
+      failures.filter((failure) => failure.penalize).map(async (failure) => {
+        const prepared = run.preparedByAgentId.get(failure.agentId);
+        const agent = run.coordinator.current().agents.find((candidate) => candidate.id === failure.agentId);
         if (prepared === undefined || agent === undefined) return;
-        await this.dependencies.recordSkillOutcome({
-          task: input.task,
+        await this.#recordSkillOutcome({
+          task: run.task,
           agent,
           requirementId: prepared.requirement.id,
           skills: prepared.skills,
           outcome: "failed",
           durationMs: 0,
-          evidence: failure.message,
+          evidence: failure.message.slice(0, 1_000),
           score: rejectedBeforeSandboxScore(),
         });
       }),
     );
   }
 
-  async #recordExecutionSkillOutcomes(input: {
-    readonly task: LeasedEngineeringTask;
-    readonly coordinator: TaskOperationCoordinator;
-    readonly preparedByAgentId: ReadonlyMap<string, PreparedAssignment>;
-    readonly result: ExecutionResult | undefined;
-  }): Promise<void> {
-    const operation = input.coordinator.current();
-    const attributedAgentId = operation.evidence
-      .toReversed()
-      .find((item) => item.outcome === "failed" && item.primaryAgentId !== null)
-      ?.primaryAgentId;
-    const durationMs = input.result?.checks.reduce((total, check) => total + check.durationMs, 0) ?? 0;
-    if (input.result?.passed) {
-      await Promise.all(
-        operation.agents.map(async (agent) => {
-          const prepared = input.preparedByAgentId.get(agent.id);
-          if (prepared === undefined) return;
-          await this.dependencies.recordSkillOutcome({
-            task: input.task,
-            agent,
-            requirementId: prepared.requirement.id,
-            skills: prepared.skills,
-            outcome: "passed",
-            durationMs,
-            evidence: "The integrated project passed the isolated sandbox acceptance pipeline.",
-            score: scoreFromExecution(input.result!),
-          });
-        }),
-      );
-      return;
-    }
-    if (attributedAgentId === undefined || attributedAgentId === null) return;
-    const agent = operation.agents.find((candidate) => candidate.id === attributedAgentId);
-    const prepared = input.preparedByAgentId.get(attributedAgentId);
-    if (agent === undefined || prepared === undefined) return;
-    await this.dependencies.recordSkillOutcome({
-      task: input.task,
-      agent,
-      requirementId: prepared.requirement.id,
-      skills: prepared.skills,
-      outcome: "failed",
-      durationMs,
-      evidence: "Execution evidence was attributed to this agent with recorded confidence.",
-      score: input.result === undefined ? rejectedBeforeSandboxScore() : scoreFromExecution(input.result),
+  async #recordExecutionSkillOutcomes(
+    run: Run,
+    result: ExecutionResult | undefined,
+    attribution: Attribution | undefined,
+  ): Promise<void> {
+    if (result === undefined) return;
+    const durationMs = result.checks.reduce((total, check) => total + check.durationMs, 0);
+    const outcomes = run.coordinator.current().agents.flatMap((agent): readonly {
+      readonly agent: EngineeringAgentSummary;
+      readonly prepared: PreparedAssignment;
+      readonly outcome: "passed" | "failed";
+    }[] => {
+      const prepared = run.preparedByAgentId.get(agent.id);
+      if (prepared === undefined) return [];
+      if (result.passed) {
+        return this.#unresolvedRequirementIds.has(prepared.requirement.id) ? [] : [{ agent, prepared, outcome: "passed" }];
+      }
+      return attribution?.agentId === agent.id && attribution.confidence >= penaltyConfidence
+        ? [{ agent, prepared, outcome: "failed" }]
+        : [];
     });
+    await Promise.all(
+      outcomes.map(({ agent, prepared, outcome }) =>
+        this.#recordSkillOutcome({
+          task: run.task,
+          agent,
+          requirementId: prepared.requirement.id,
+          skills: prepared.skills,
+          outcome,
+          durationMs,
+          evidence: outcome === "passed"
+            ? "The integrated project passed the acceptance pipeline."
+            : `Execution evidence points to this agent with confidence ${attribution?.confidence ?? 0}.`,
+          score: scoreFromExecution(result),
+        }),
+      ),
+    );
+  }
+
+  /** One agent gets one verdict per task, however many stages report on it. */
+  async #recordSkillOutcome(input: Parameters<WorkforceExecutionDependencies["recordSkillOutcome"]>[0]): Promise<void> {
+    if (this.#judgedAgentIds.has(input.agent.id)) return;
+    this.#judgedAgentIds.add(input.agent.id);
+    await this.dependencies.recordSkillOutcome(input);
+  }
+
+  /** Counts what an agent run cost, whether or not it led to anything. */
+  async #charge<T extends { readonly tokens: number | undefined }>(run: Promise<T>): Promise<T> {
+    try {
+      const result = await run;
+      this.#tokens += result.tokens ?? 0;
+      return result;
+    } catch (error: unknown) {
+      this.#tokens += costOf(error);
+      throw error;
+    }
+  }
+
+  /** Checked before an agent starts. Work that is already paid for is always used. */
+  #assertBudget(): void {
+    const limit = this.dependencies.limits.maxTokensPerTask;
+    if (limit !== undefined && this.#tokens >= limit) throw new TokenBudgetExceededError(this.#tokens, limit);
   }
 
   async #assertExecutionPermitted(): Promise<void> {
-    if (!(await this.dependencies.isExecutionPermitted())) {
-      throw new EngineeringExecutionStoppedError();
+    this.#signal.throwIfAborted();
+    const permitted = await this.dependencies.isExecutionPermitted().catch((error: unknown) => {
+      // The control plane did not answer. No agent caused that, and waiting usually helps.
+      throw new AgentInfrastructureError({
+        reason: "unavailable",
+        message: error instanceof Error ? error.message : "The control plane did not answer.",
+      });
+    });
+    if (!permitted) {
+      const stopped = new EngineeringExecutionStoppedError();
+      // Agents that are still running stop too, instead of finishing work nobody will accept.
+      this.#stop.abort(stopped);
+      throw stopped;
     }
   }
+
+  /** After a stop the control plane rejects every update, so a rejected update can also mean "stopped". */
+  async #wasStopped(error: unknown): Promise<boolean> {
+    if (this.#signal.aborted || error instanceof EngineeringExecutionStoppedError) return true;
+    return !(await this.dependencies.isExecutionPermitted().catch(() => true));
+  }
+
+  async #reportFailure(
+    task: LeasedEngineeringTask,
+    coordinator: TaskOperationCoordinator | undefined,
+    error: unknown,
+  ): Promise<void> {
+    const detail = error instanceof Error ? error.message : "The engineering orchestrator encountered an unknown failure.";
+    const check = error instanceof TokenBudgetExceededError ? "Token budget" : "Engineering orchestrator";
+    const failure = evidence({ check, outcome: error instanceof TokenBudgetExceededError ? "blocked" : "failed", detail });
+    const events = [event(task.operation.id, "WORKFLOW_BLOCKED", `The task could not finish: ${detail}`)];
+    if (coordinator === undefined) {
+      await this.dependencies.publish(task, block(task.operation, failure), events);
+      return;
+    }
+    await coordinator.transition({ reduce: (current) => block(current, failure), events });
+  }
+}
+
+class AssignmentFailedError extends Error {
+  public constructor(public readonly failures: readonly FailedAssignment[]) {
+    super(failures.map((failure) => failure.message).join(" "));
+    this.name = "AssignmentFailedError";
+  }
+}
+
+class RepeatedProposalError extends Error {
+  public constructor(reason: string) {
+    super(`You returned the same change that was already rejected. Take a different approach. ${reason}`);
+    this.name = "RepeatedProposalError";
+  }
+}
+
+function proposalDigest(proposal: AgentPatchProposal): string {
+  return createHash("sha256")
+    .update(JSON.stringify([proposal.files, proposal.deletedPaths ?? [], proposal.verification ?? null]))
+    .digest("hex");
 }
 
 function completedResults(
@@ -1274,15 +1778,16 @@ function failuresFromResults(
   preparedByAgentId: ReadonlyMap<string, PreparedAssignment>,
 ): readonly FailedAssignment[] {
   return results.flatMap((result) => {
-    if (result.kind === "completed") return [];
+    if (result.kind !== "failed") return [];
     const prepared = preparedByAgentId.get(result.agentId);
     return [
       {
         agentId: result.agentId,
         requirementId: prepared?.requirement.id ?? "assignment",
         message: result.message,
-        check: "Agent assignment",
-        confidence: 1,
+        check: result.penalize ? "Agent assignment" : "Agent availability",
+        confidence: result.penalize ? 1 : null,
+        penalize: result.penalize,
       },
     ];
   });
@@ -1301,14 +1806,11 @@ function reviewFailuresFromResults(results: readonly AssignmentResult[]): readon
   });
 }
 
-function hasSecurityReviewFailure(
-  failures: readonly ReviewFailure[],
+function isSecurityReviewer(
+  agentId: string,
   preparedByAgentId: ReadonlyMap<string, PreparedAssignment>,
 ): boolean {
-  return failures.some((failure) => {
-    const reviewer = preparedByAgentId.get(failure.reviewerAgentId);
-    return reviewer !== undefined && /\bsecurity\b/iu.test(reviewer.role);
-  });
+  return /\bsecurity\b/iu.test(preparedByAgentId.get(agentId)?.role ?? "");
 }
 
 function validateReviewVerification(input: {
@@ -1379,7 +1881,7 @@ function evidence(input: {
     requirementId: input.requirementId ?? null,
     check: input.check,
     outcome: input.outcome,
-    detail: input.detail,
+    detail: input.detail.trim().slice(0, 500) || "No detail was reported.",
     primaryAgentId: input.primaryAgentId ?? null,
     attributionConfidence: input.confidence ?? null,
   };
@@ -1404,6 +1906,8 @@ function block(
 function projectExecutionResult(
   operation: EngineeringOperationSummary,
   execution: ProjectExecution,
+  attribution: Attribution | undefined,
+  unresolvedRequirementIds: ReadonlySet<string>,
 ): EngineeringOperationSummary {
   const { executionId, result } = execution;
   if (result === undefined) {
@@ -1419,79 +1923,133 @@ function projectExecutionResult(
       }),
     );
   }
-  const primary = operation.agents.find((agent) => !/(?:qa|test)/iu.test(agent.role));
-  const sandboxEvidence = result.checks
-    .filter((check) => check.status !== "skipped")
-    .map((check) =>
-      evidence({
-        requirementId: check.status === "failed" ? primary?.requirementIds[0] ?? null : null,
-        check: check.name,
-        outcome: check.status === "passed" ? "passed" : "failed",
-        detail:
-          check.status === "passed"
-            ? `${check.name} completed in ${check.durationMs} ms.`
-            : `${check.name} failed with exit code ${check.exitCode ?? "unavailable"}.`,
-        primaryAgentId: check.status === "failed" ? primary?.id ?? null : null,
-        confidence: check.status === "failed" && primary !== undefined ? 0.45 : null,
-      }),
-    );
+  const blamed = attribution !== undefined && attribution.confidence >= penaltyConfidence ? attribution : undefined;
+  const checks = result.checks.flatMap((check) => {
+    if (check.status === "skipped") {
+      // Saying nothing here would let an unverified result look verified.
+      return check.name === "verification"
+        ? [evidence({ check: check.name, outcome: "blocked", detail: check.stdout })]
+        : [];
+    }
+    if (check.status === "passed") {
+      return [evidence({ check: check.name, outcome: "passed", detail: `${check.name} completed in ${check.durationMs} ms.` })];
+    }
+    return [evidence({
+      requirementId: attribution?.requirementId ?? null,
+      check: check.name,
+      outcome: "failed",
+      detail: `${check.name} failed with exit code ${check.exitCode ?? "unavailable"}.`,
+      primaryAgentId: attribution?.agentId ?? null,
+      confidence: attribution?.confidence ?? null,
+    })];
+  });
   return {
     ...operation,
-    status: result.passed ? "approved" : "blocked",
+    // Passing checks do not replace a review that found something or never happened.
+    status: result.passed && unresolvedRequirementIds.size === 0 ? "approved" : "blocked",
     requirements: operation.requirements.map((requirement) => ({
       ...requirement,
-      status: result.passed ? "passed" : requirement.status,
+      status: unresolvedRequirementIds.has(requirement.id)
+        ? "failed"
+        : result.passed
+          ? "passed"
+          : requirement.id === blamed?.requirementId ? "failed" : requirement.status,
     })),
     agents: operation.agents.map((agent) => ({
       ...agent,
-      score: result.passed || agent.id === primary?.id ? scoreFromExecution(result) : agent.score,
+      score: (result.passed && !agent.requirementIds.some((id) => unresolvedRequirementIds.has(id))) || agent.id === blamed?.agentId
+        ? scoreFromExecution(result)
+        : agent.score,
     })),
     sandbox: {
       status: result.passed ? "passed" : "failed",
       buildId: executionId,
       detectedPort: result.detectedPort,
     },
-    evidence: [...operation.evidence, ...sandboxEvidence].slice(-50),
+    evidence: [...operation.evidence, ...checks].slice(-50),
   };
+}
+
+/** A requirement built on something that is missing cannot work either. */
+function addDependents(leftOut: Set<string>, dependsOn: ReadonlyMap<string, readonly string[]>): void {
+  for (let before = -1; before !== leftOut.size; ) {
+    before = leftOut.size;
+    for (const [id, needs] of dependsOn) if (needs.some((need) => leftOut.has(need))) leftOut.add(id);
+  }
+}
+
+function markPassingPart(operation: EngineeringOperationSummary, part: PassingPart | undefined): EngineeringOperationSummary {
+  if (part === undefined) return operation;
+  return {
+    ...operation,
+    requirements: operation.requirements.map((requirement) => ({
+      ...requirement,
+      status: part.kept.has(requirement.id)
+        ? "passed"
+        : part.leftOut.has(requirement.id) && requirement.status !== "failed" ? "blocked" : requirement.status,
+    })),
+  };
+}
+
+function executionStartedEvents(taskId: string, backend: ExecutionBackend, executionId: string): EngineeringEventSummary[] {
+  switch (backend) {
+    case "local-static":
+      return [
+        event(taskId, "LOCAL_EXECUTION_STARTED", `Local static executor ${executionId} started a guarded loopback verification run.`),
+        event(taskId, "BUILD_STARTED", "The local executor is verifying the generated static artifact without running generated commands."),
+        event(taskId, "TEST_STARTED", "The local static executor records only deterministic delivery and health checks."),
+      ];
+    case "local-project":
+      return [
+        event(taskId, "LOCAL_EXECUTION_STARTED", `Local project executor ${executionId} started in the integration workspace.`),
+        event(taskId, "TEST_STARTED", "Sisyphus is running the operator's own verification commands."),
+      ];
+    case "codebuild":
+      return [
+        event(taskId, "AWS_SANDBOX_STARTED", `CodeBuild ${executionId} accepted the isolated source artifact.`),
+        event(taskId, "BUILD_STARTED", "The trusted sandbox runner started dependency installation and the project build."),
+        event(taskId, "TEST_STARTED", "The trusted sandbox runner will execute the project's declared automated tests."),
+      ];
+  }
 }
 
 function executionEvents(
   taskId: string,
   execution: ProjectExecution,
+  unresolvedRequirementIds: ReadonlySet<string>,
 ): EngineeringEventSummary[] {
-  const { executionId, result } = execution;
+  const { result } = execution;
   if (result === undefined) {
     return [
-      execution.backend === "local-static"
-        ? event(taskId, "LOCAL_EXECUTION_STARTED", `Local static executor ${executionId} started a guarded verification run.`)
-        : event(taskId, "AWS_SANDBOX_STARTED", `CodeBuild ${executionId} started the isolated sandbox run.`),
       event(taskId, "BUILD_FAILED", `${execution.backend} did not publish the required structured result artifact.`),
       event(taskId, "WORKFLOW_BLOCKED", "The project needs execution evidence before it can be approved."),
     ];
   }
-  const events = [
+  const checkEvents = result.checks.flatMap((check) => {
+    if (check.name === "health-check") {
+      return [
+        event(taskId, "DEV_SERVER_STARTED", execution.backend === "local-static" ? "The local executor started a guarded loopback static server." : "The sandbox started a supervised development server for runtime verification."),
+        event(taskId, check.status === "passed" ? "HEALTH_CHECK_PASSED" : "HEALTH_CHECK_FAILED", `Health check ${check.status}.`),
+      ];
+    }
+    if (check.name === "tests" && check.status === "failed") {
+      return [event(taskId, "TEST_FAILED", "Automated tests reported a real failure.")];
+    }
+    if (check.name === "dependency-security" && check.status === "failed") {
+      return [event(taskId, "SECURITY_FAILED", "Dependency security checks failed in the sandbox.")];
+    }
+    return [];
+  });
+  return [
     event(taskId, result.passed ? "BUILD_PASSED" : "BUILD_FAILED", `The ${execution.backend} execution ${result.passed ? "passed" : "reported a failure"}.`),
-    ...result.checks.flatMap((check) => {
-      if (check.name === "health-check") {
-        return [
-          event(taskId, "DEV_SERVER_STARTED", execution.backend === "local-static" ? "The local executor started a guarded loopback static server." : "The sandbox started a supervised development server for runtime verification."),
-          event(taskId, check.status === "passed" ? "HEALTH_CHECK_PASSED" : "HEALTH_CHECK_FAILED", `Health check ${check.status}.`),
-        ];
-      }
-      if (check.name === "tests" && check.status === "failed") {
-        return [event(taskId, "TEST_FAILED", "Automated tests reported a real sandbox failure.")];
-      }
-      if (check.name === "dependency-security" && check.status === "failed") {
-        return [event(taskId, "SECURITY_FAILED", "Dependency security checks failed in the sandbox.")];
-      }
-      return [];
-    }),
-  ];
-  events.push(
+    ...checkEvents,
     event(taskId, "SCORE_UPDATED", "Sisyphus updated agent scores from execution evidence."),
-    event(taskId, result.passed ? "PROJECT_APPROVED" : "WORKFLOW_BLOCKED", result.passed ? "The integrated project passed the execution acceptance pipeline." : "The project needs attention after execution evidence reported a failure."),
-  );
-  return events;
+    !result.passed
+      ? event(taskId, "WORKFLOW_BLOCKED", "The project needs attention after execution evidence reported a failure.")
+      : unresolvedRequirementIds.size > 0
+        ? event(taskId, "WORKFLOW_BLOCKED", `The checks passed, but the review of ${[...unresolvedRequirementIds].toSorted().join(", ")} did not.`)
+        : event(taskId, "PROJECT_APPROVED", "The integrated project passed the execution acceptance pipeline."),
+  ];
 }
 
 function event(

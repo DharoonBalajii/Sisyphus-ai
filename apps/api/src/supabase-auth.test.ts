@@ -1,12 +1,14 @@
 import {
   SignJWT,
   createLocalJWKSet,
+  errors,
   exportJWK,
   generateKeyPair,
 } from "jose";
 import { beforeAll, describe, expect, it } from "vitest";
 import {
   createSupabaseCredentialResolver,
+  CredentialVerificationUnavailableError,
   type SupabaseCredentialResolverOptions,
 } from "./supabase-auth.js";
 
@@ -38,9 +40,11 @@ async function accessToken(input: {
   audience?: string;
   appMetadata?: unknown;
   userMetadata?: unknown;
+  anonymous?: boolean;
 }) {
   return new SignJWT({
     role: "authenticated",
+    ...(input.anonymous === undefined ? {} : { is_anonymous: input.anonymous }),
     app_metadata: input.appMetadata ?? {},
     user_metadata: input.userMetadata ?? {},
   })
@@ -111,6 +115,67 @@ describe("Supabase user credential resolution", () => {
     await expect(
       resolver.resolveCredential(await accessToken({})),
     ).resolves.toBeUndefined();
+  });
+
+  it("does not grant the configured defaults to an anonymous session", async () => {
+    const resolver = createSupabaseCredentialResolver({
+      projectUrl,
+      defaultTenantId: "tenant-acme",
+      defaultRole: "member",
+      keyResolver: testKeyResolver(),
+    });
+
+    await expect(
+      resolver.resolveCredential(await accessToken({ anonymous: true })),
+    ).resolves.toBeUndefined();
+    await expect(
+      resolver.resolveCredential(await accessToken({ anonymous: false })),
+    ).resolves.toMatchObject({ tenantId: "tenant-acme", role: "member" });
+    await expect(
+      resolver.resolveCredential(
+        await accessToken({
+          anonymous: true,
+          appMetadata: { sisyphus_tenant_id: "tenant-beta", sisyphus_role: "viewer" },
+        }),
+      ),
+    ).resolves.toMatchObject({ tenantId: "tenant-beta", role: "viewer" });
+  });
+
+  it("rejects a token that never expires", async () => {
+    const resolver = createSupabaseCredentialResolver({
+      projectUrl,
+      defaultTenantId: "tenant-acme",
+      keyResolver: testKeyResolver(),
+    });
+    const token = await new SignJWT({ role: "authenticated" })
+      .setProtectedHeader({ alg: "ES256", kid: "test-key" })
+      .setIssuer(issuer)
+      .setAudience("authenticated")
+      .setSubject(subjectId)
+      .sign(privateKey);
+
+    await expect(resolver.resolveCredential(token)).resolves.toBeUndefined();
+  });
+
+  it("reports unreachable signing keys as an outage instead of a revoked credential", async () => {
+    const outages = [
+      new errors.JWKSTimeout(),
+      new errors.JOSEError("Expected 200 OK from the JSON Web Key Set HTTP response"),
+      new TypeError("fetch failed"),
+    ];
+    for (const outage of outages) {
+      const resolver = createSupabaseCredentialResolver({
+        projectUrl,
+        defaultTenantId: "tenant-acme",
+        keyResolver: async () => {
+          throw outage;
+        },
+      });
+      await expect(resolver.resolveCredential(await accessToken({}))).rejects.toBeInstanceOf(
+        CredentialVerificationUnavailableError,
+      );
+      await expect(resolver.resolveCredential("not-a-token")).resolves.toBeUndefined();
+    }
   });
 
   it("rejects the wrong issuer, audience, signature, and malformed trusted role", async () => {

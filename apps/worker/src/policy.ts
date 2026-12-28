@@ -78,6 +78,8 @@ interface VerifyPolicyBundleInput {
   readonly publicKeys: Readonly<Record<string, string>>;
   readonly identity: WorkerPolicyIdentity;
   readonly now: Date;
+  /** Only for a bundle this worker applied before it expired; a fetched one has to be current. */
+  readonly acceptExpired?: boolean | undefined;
 }
 
 export function verifyPolicyBundle(
@@ -91,7 +93,9 @@ export function verifyPolicyBundle(
   const issuedAt = new Date(bundle.payload.issuedAt);
   const expiresAt = new Date(bundle.payload.expiresAt);
   if (issuedAt > verification.now) throw new Error("Policy bundle is not active yet.");
-  if (expiresAt <= verification.now) throw new Error("Policy bundle has expired.");
+  if (verification.acceptExpired !== true && expiresAt <= verification.now) {
+    throw new Error("Policy bundle has expired.");
+  }
   if (expiresAt <= issuedAt) throw new Error("Policy bundle lifetime is invalid.");
   if (bundle.payload.tenantId !== verification.identity.tenantId) {
     throw new Error("Policy bundle belongs to a different tenant.");
@@ -124,12 +128,63 @@ export function verifyPolicyBundle(
   return bundle.payload;
 }
 
+// An expired policy keeps what it forbade or tightened. What it allowed, relaxed, routed or shared
+// needs a current signature, so those parts come from the local policy again.
+function constraintAfterExpiry(input: {
+  readonly expired: EvaluationConstraint;
+  readonly local: EvaluationConstraint;
+  readonly bundle: SignedPolicyBundlePayload;
+}): EvaluationConstraint {
+  const { expired, local, bundle } = input;
+  return parseEvaluationConstraint({
+    ...local,
+    policyId: expired.policyId,
+    policyVersionId: expired.policyVersionId,
+    passThreshold: Math.max(expired.passThreshold ?? 0, local.passThreshold ?? 0),
+    retryLimit: Math.max(expired.retryLimit ?? 2, local.retryLimit ?? 2),
+    cloudEvidence: { kind: "disabled" },
+    ...(expired.toolPolicy.kind === "deny"
+      ? {
+          requiredCapabilities: expired.requiredCapabilities,
+          toolPolicy: {
+            kind: "deny",
+            reason: `${expired.toolPolicy.reason} (Signed policy revision ${bundle.revision} expired at ${bundle.expiresAt}. Its denials stay in force until the Sisyphus worker can refresh the policy.)`,
+          },
+        }
+      : {}),
+  });
+}
+
 export class MutablePolicyProvider implements PolicyProvider {
   readonly #localConstraint: EvaluationConstraint;
+  readonly #now: () => Date;
+  readonly #onExpired: (bundle: SignedPolicyBundlePayload) => void;
   #bundle: SignedPolicyBundlePayload | undefined;
+  #reportedExpiry: SignedPolicyBundlePayload | undefined;
 
-  public constructor(initial: EvaluationConstraint) {
+  public constructor(
+    initial: EvaluationConstraint,
+    options: {
+      readonly now?: (() => Date) | undefined;
+      readonly onExpired?: ((bundle: SignedPolicyBundlePayload) => void) | undefined;
+    } = {},
+  ) {
     this.#localConstraint = parseEvaluationConstraint(initial);
+    this.#now = options.now ?? (() => new Date());
+    this.#onExpired = options.onExpired ?? (() => undefined);
+  }
+
+  /** The bundle in use, if it has expired. Reports each expired bundle once. */
+  public expiredBundle(): SignedPolicyBundlePayload | undefined {
+    const bundle = this.#bundle;
+    if (bundle === undefined || Date.parse(bundle.expiresAt) > this.#now().getTime()) {
+      return undefined;
+    }
+    if (this.#reportedExpiry !== bundle) {
+      this.#reportedExpiry = bundle;
+      this.#onExpired(bundle);
+    }
+    return bundle;
   }
 
   public async constraintFor(event: HookObservation): Promise<EvaluationConstraint> {
@@ -147,11 +202,14 @@ export class MutablePolicyProvider implements PolicyProvider {
     });
     const selected = applicable?.[0];
     if (selected === undefined) return this.#localConstraint;
-    return parseEvaluationConstraint({
+    const signed = parseEvaluationConstraint({
       ...selected.constraint,
       passThreshold: selected.passThreshold,
       retryLimit: selected.retryLimit,
     });
+    const bundle = this.expiredBundle();
+    if (bundle === undefined) return signed;
+    return constraintAfterExpiry({ expired: signed, local: this.#localConstraint, bundle });
   }
 
   public replaceBundle(payload: SignedPolicyBundlePayload): void {
@@ -213,6 +271,7 @@ export class PolicyBundleSynchronizer {
       publicKeys: this.#publicKeys,
       identity: this.#identity,
       now: this.#now(),
+      acceptExpired: true,
     });
     if (payload.revision !== stored.revision || payloadDigest(payload) !== stored.payloadDigest) {
       throw new Error("Stored policy bundle does not match its persisted state.");

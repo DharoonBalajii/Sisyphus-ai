@@ -23,7 +23,7 @@ import {
 } from "@sisyphus/adapter-kit";
 
 import { createOpenCodeAdapter } from "../src/index.js";
-import { loadFixture } from "./fixture.js";
+import { finishAssistantMessage, loadFixture } from "./fixture.js";
 
 describe("OpenCode adapter conformance", () => {
   it("passes normalized grading and telemetry without claiming continuation", async () => {
@@ -34,7 +34,8 @@ describe("OpenCode adapter conformance", () => {
     const prompt = adapter.parseEvent(loadFixture("chat-message.json"));
     const request = adapter.parseEvent(loadFixture("tool-before.json"));
     const result = adapter.parseEvent(loadFixture("tool-after.json"));
-    const rootStop = adapter.parseEvent(loadFixture("text-complete.json"));
+    finishAssistantMessage(adapter);
+    const rootStop = adapter.parseEvent(loadFixture("session-idle.json"));
     const subagentStop = adapter.parseEvent(loadFixture("task-after.json"));
     if (
       prompt.kind !== "prompt" ||
@@ -167,7 +168,7 @@ describe("OpenCode adapter conformance", () => {
         { kind: "tool-result", rawEvent: loadFixture("tool-after.json"), decision: resultDecision },
         {
           kind: "root-stop",
-          rawEvent: loadFixture("text-complete.json"),
+          rawEvent: loadFixture("session-idle.json"),
           decision: allow(rootStop.eventId, "rootStopContinuation"),
           retryResponseAccepted: () => false,
         },

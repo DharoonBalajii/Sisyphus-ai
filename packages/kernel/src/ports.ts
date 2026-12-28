@@ -23,9 +23,14 @@ export type EvaluationInput = {
   readonly constraint: EvaluationConstraint;
 };
 
+export type DeterministicEvaluationInput = EvaluationInput & {
+  /** Aborts when the evaluation deadline passes and the result can no longer be used. */
+  readonly signal?: AbortSignal | undefined;
+};
+
 export interface DeterministicEvaluator {
   readonly id: string;
-  evaluate(input: EvaluationInput): Promise<DeterministicCheckResult>;
+  evaluate(input: DeterministicEvaluationInput): Promise<DeterministicCheckResult>;
 }
 
 export interface EvaluationJudge {

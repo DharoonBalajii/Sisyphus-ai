@@ -1,4 +1,4 @@
-import { resolve } from "node:path";
+import { realpathSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { drizzle } from "drizzle-orm/postgres-js";
 import { migrate } from "drizzle-orm/postgres-js/migrator";
@@ -26,7 +26,8 @@ export async function migratePostgres(connectionUrl: string): Promise<void> {
 const invokedPath = process.argv[1];
 if (
   invokedPath !== undefined &&
-  resolve(invokedPath) === resolve(fileURLToPath(import.meta.url))
+  // Node resolves links for a module's own URL but not for the path it was started with.
+  realpathSync(invokedPath) === realpathSync(fileURLToPath(import.meta.url))
 ) {
   const environment = z
     .object({ SISYPHUS_MIGRATION_DATABASE_URL: z.string().url() })

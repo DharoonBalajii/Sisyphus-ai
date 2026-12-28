@@ -129,6 +129,16 @@ async function runMcpProxy(): Promise<void> {
   const remoteTransport = new StreamableHTTPClientTransport(
     localWorkerUrl(endpoint, "/mcp"),
     {
+      // The proxy outlives worker restarts, and in between any local process can take the port.
+      // The listener has to prove itself before each request that carries the credential.
+      fetch: async (url, init) => {
+        await authenticateWorker({
+          endpoint,
+          request: fetch,
+          token: environment.SISYPHUS_MCP_TOKEN,
+        });
+        return fetch(url, init);
+      },
       requestInit: {
         headers: { authorization: `Bearer ${environment.SISYPHUS_MCP_TOKEN}` },
         redirect: "error",

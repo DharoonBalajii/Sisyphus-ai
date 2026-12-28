@@ -1,7 +1,9 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { createOpenRouterTierPolicy, modelForTierPlan } from "./model-tier-policy.js";
-import { fallbackPlanForSimpleWebRequest, OpenRouterClient } from "./openrouter.js";
+import { AgentInfrastructureError } from "./failures.js";
+import { OpenRouterClient } from "./openrouter.js";
+import { fallbackPlanForSimpleWebRequest } from "./workforce-planning.js";
 import { validateWorkforceShape } from "./workforce-policy.js";
 
 test("keeps review agents on their assigned reviewer model during retries", () => {
@@ -92,4 +94,45 @@ test("falls back to one frontend owner for a simple landing page when a planner 
     fallbackPlanForSimpleWebRequest("Build a web app with a backend API and database persistence.", 12),
     undefined,
   );
+});
+
+const requirement = { id: "REQ-01", title: "Create product listing page with testimonials", acceptanceCriteria: ["Lists products."] };
+const patch = { safeActivity: "editing-files", safeActivityDetail: "x", summary: "x", files: [{ path: "index.html", content: "x" }] };
+
+async function propose(respond: () => Response, role = "frontend") {
+  const original = globalThis.fetch;
+  let body = "";
+  globalThis.fetch = async (_url, init) => { body = String(init?.body); return respond(); };
+  try {
+    const client = new OpenRouterClient("test-key", createOpenRouterTierPolicy({ plannerModel: undefined, specialistModel: undefined, roleModels: {} }), 4);
+    const result = await client.proposePatch({
+      request: "Build a shop with a product page.", modelTier: "low", project: "generated", requirement, role, iteration: 1, skills: [],
+    });
+    return { result, body };
+  } finally {
+    globalThis.fetch = original;
+  }
+}
+const completion = (content: string, finish_reason = "stop") => () => Response.json({ choices: [{ message: { content }, finish_reason }] });
+
+test("a builder stays a builder when its title mentions a product or testimonials", async () => {
+  const { body } = await propose(completion(JSON.stringify(patch)));
+  assert.match(body, /You are the implementation owner/u);
+  assert.doesNotMatch(body, /evaluation-only/u);
+});
+
+test("reads JSON that a model wrapped in a code fence", async () => {
+  const { result } = await propose(completion(`Here it is:\n\`\`\`json\n${JSON.stringify(patch)}\n\`\`\``));
+  assert.equal(result.proposal.files[0]?.path, "index.html");
+});
+
+test("separates provider problems from agent mistakes", async () => {
+  const limited = () => new Response("{}", { status: 429, headers: { "retry-after": "7" } });
+  await assert.rejects(propose(limited), (error: unknown) =>
+    error instanceof AgentInfrastructureError && error.reason === "rate-limited" && error.retryAfterMs === 7_000);
+  await assert.rejects(propose(() => new Response("{}", { status: 401 })), (error: unknown) =>
+    error instanceof AgentInfrastructureError && !error.retryable);
+  await assert.rejects(propose(() => Response.json({ error: { code: 502, message: "upstream" } })), (error: unknown) =>
+    error instanceof AgentInfrastructureError && error.reason === "unavailable");
+  await assert.rejects(propose(completion("{", "length")), /cut off/u);
 });

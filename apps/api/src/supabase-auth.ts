@@ -1,6 +1,7 @@
 import { TenantIdSchema } from "@sisyphus/domain";
 import {
   createRemoteJWKSet,
+  errors,
   jwtVerify,
   type JWTVerifyGetKey,
 } from "jose";
@@ -18,9 +19,28 @@ const SupabaseClaimsSchema = z
   .object({
     sub: z.uuid(),
     role: z.literal("authenticated"),
+    is_anonymous: z.boolean().default(false),
     app_metadata: TrustedAppMetadataSchema.default({}),
   })
   .passthrough();
+
+/** The token could not be checked. This is an outage, not an invalid credential. */
+export class CredentialVerificationUnavailableError extends Error {
+  public constructor(cause: unknown) {
+    super("The identity provider keys could not be loaded.", { cause });
+    this.name = "CredentialVerificationUnavailableError";
+  }
+}
+
+function isRejectedToken(error: unknown): boolean {
+  if (error instanceof z.ZodError) return true;
+  return (
+    error instanceof errors.JOSEError &&
+    // Both mean that the key set itself was unreachable or answered with an error.
+    !(error instanceof errors.JWKSTimeout) &&
+    error.code !== errors.JOSEError.code
+  );
+}
 
 export interface SupabaseCredentialResolverOptions {
   readonly projectUrl: string;
@@ -54,10 +74,14 @@ export function createSupabaseCredentialResolver(
           algorithms: ["ES256"],
           audience: "authenticated",
           issuer,
+          requiredClaims: ["exp"],
         });
         const claims = SupabaseClaimsSchema.parse(verified.payload);
+        // Anyone can start an anonymous session, so the defaults for signed-in users
+        // must not apply to it.
         const tenantId =
-          claims.app_metadata.sisyphus_tenant_id ?? defaultTenantId;
+          claims.app_metadata.sisyphus_tenant_id ??
+          (claims.is_anonymous ? undefined : defaultTenantId);
         if (tenantId === undefined) {
           return undefined;
         }
@@ -67,8 +91,9 @@ export function createSupabaseCredentialResolver(
           subjectId: claims.sub,
           role: claims.app_metadata.sisyphus_role ?? defaultRole,
         };
-      } catch {
-        return undefined;
+      } catch (error: unknown) {
+        if (isRejectedToken(error)) return undefined;
+        throw new CredentialVerificationUnavailableError(error);
       }
     },
   };

@@ -32,9 +32,14 @@ export type SafetyReport = {
 const allowedScripts = new Set(["build", "dev", "test", "test:e2e", "lint", "typecheck"]);
 const forbiddenScriptPattern = /(?:^|\s)(?:rm|del|rmdir|curl|wget|powershell|cmd|bash|sh|chmod|chown|sudo|docker|git)\b|[;&|`]|\$\(|>\s*\S/iu;
 const credentialPattern = /\b(?:AKIA[A-Z0-9]{16}|sk-[A-Za-z0-9_-]{20,}|sb_publishable_[A-Za-z0-9_-]{20,}|eyJ[A-Za-z0-9_-]{20,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,})\b/u;
-const unsafeSourcePattern = /(?:node:child_process|from\s+["']child_process|require\(["']child_process|\beval\s*\(|\bFunction\s*\(|process\.binding\s*\()/u;
-const hostFilesystemPattern = /(?:node:fs|from\s+["']fs|require\(["']fs)/u;
-const outboundNetworkPattern = /(?:node:https|node:http|from\s+["']https?|require\(["']https?)/u;
+// A module can be loaded by `from`, a bare `import`, `import()` or `require()`.
+const moduleReference = String.raw`(?:from\s*|import\s*\(?\s*|require\s*\(\s*)["'\x60]`;
+const unsafeSourcePattern = new RegExp(
+  String.raw`node:child_process|${moduleReference}child_process\b|\beval\s*\(|\bFunction\s*\(|process\.binding\s*\(`,
+  "u",
+);
+const hostFilesystemPattern = new RegExp(String.raw`node:fs|${moduleReference}fs(?:\/promises)?["'\x60]`, "u");
+const outboundNetworkPattern = new RegExp(String.raw`node:https?|${moduleReference}https?["'\x60]`, "u");
 
 export async function scanWorkspace(workspace: string): Promise<SafetyReport> {
   const findings: SafetyFinding[] = [];
@@ -115,8 +120,12 @@ async function inspectSources(
   findings: SafetyFinding[],
 ): Promise<void> {
   for (const file of files) {
-    if (file === "package.json") continue;
     const content = await readFile(join(workspace, file), "utf8");
+    if (file === "package.json") {
+      // The manifest has its own policy; it still must not carry a credential.
+      if (credentialPattern.test(content)) findings.push(credentialFinding(file));
+      continue;
+    }
     inspectSource(file, content, findings);
   }
 }
@@ -173,6 +182,49 @@ function inspectManifest(
   }
 }
 
+function credentialFinding(file: string): SafetyFinding {
+  return {
+    category: "secret",
+    severity: "critical",
+    detail: `Credential-shaped content was found in ${file}.`,
+  };
+}
+
+/**
+ * Checks only what the agents changed in a repository the operator already owns. Process,
+ * filesystem and network use are normal there, so they are reported rather than blocked.
+ */
+export async function scanChangedFiles(
+  workspace: string,
+  changedFiles: readonly string[],
+): Promise<Pick<SafetyReport, "passed" | "findings">> {
+  const findings: SafetyFinding[] = [];
+  for (const file of changedFiles) {
+    if (file === ".git" || file.startsWith(".git/") || file === ".sisyphus" || file.startsWith(".sisyphus/")) {
+      findings.push({ category: "source", severity: "critical", detail: `Agents may not change the control path ${file}.` });
+      continue;
+    }
+    if (/(?:^|\/)\.env(?:\.(?!example$|sample$|template$)[^/]+)?$/iu.test(file)) {
+      findings.push({ category: "secret", severity: "critical", detail: `Agents may not change the environment file ${file}.` });
+      continue;
+    }
+    const target = join(workspace, file);
+    const metadata = await lstat(target).catch(() => undefined);
+    if (metadata === undefined) continue;
+    if (metadata.isSymbolicLink()) {
+      findings.push({ category: "filesystem", severity: "critical", detail: `Agents may not add symbolic links (${file}).` });
+      continue;
+    }
+    if (!metadata.isFile() || metadata.size > 5_000_000) continue;
+    const content = await readFile(target, "utf8");
+    if (credentialPattern.test(content)) findings.push(credentialFinding(file));
+    if (unsafeSourcePattern.test(content)) {
+      findings.push({ category: "source", severity: "warning", detail: `Process execution or dynamic evaluation appears in ${file}.` });
+    }
+  }
+  return { passed: !findings.some((finding) => finding.severity === "critical"), findings };
+}
+
 function inspectSource(file: string, content: string, findings: SafetyFinding[]): void {
   if (file === ".sisyphus" || file.startsWith(".sisyphus/")) {
     findings.push({
@@ -182,11 +234,7 @@ function inspectSource(file: string, content: string, findings: SafetyFinding[])
     });
   }
   if (credentialPattern.test(content)) {
-    findings.push({
-      category: "secret",
-      severity: "critical",
-      detail: `Credential-shaped content was found in ${file}.`,
-    });
+    findings.push(credentialFinding(file));
   }
   if (unsafeSourcePattern.test(content)) {
     findings.push({
@@ -216,7 +264,10 @@ async function sourceFiles(root: string, findings: SafetyFinding[]): Promise<str
   async function visit(directory: string): Promise<void> {
     const entries = await readdir(directory, { withFileTypes: true });
     for (const entry of entries) {
-      if ([".git", "node_modules", "dist", "build", ".next"].includes(entry.name)) continue;
+      // The archive leaves out these folders only at the root. A nested build/ or dist/
+      // folder ships with the project, so it has to be scanned.
+      if (entry.name === ".git") continue;
+      if (directory === root && ["node_modules", "dist", "build", ".next"].includes(entry.name)) continue;
       const absolutePath = join(directory, entry.name);
       const relativePath = relative(root, absolutePath).replaceAll("\\", "/");
       const metadata = await lstat(absolutePath);

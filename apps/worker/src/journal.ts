@@ -82,6 +82,7 @@ interface LocalDispositionRevisionInput {
 
 export interface RecordedDecision {
   readonly eventId: string;
+  readonly committedAt: string;
   readonly decision: JsonValue;
   readonly envelopeDigest: string;
   readonly evidence: DecisionEvidenceReference;
@@ -194,7 +195,7 @@ function activationLeaseSelect(): string {
 
 function ensureDecisionColumn(
   database: DatabaseSync,
-  name: "envelope_digest" | "evidence_handle" | "evidence_digest",
+  name: "envelope_digest" | "evidence_handle" | "evidence_digest" | "evidence_removed_at",
 ): void {
   const columns = database.prepare("PRAGMA table_info(decisions)").all();
   const exists = columns.some((row) => row["name"] === name);
@@ -208,6 +209,54 @@ function ensureActivationLeaseRuntimeColumn(database: DatabaseSync): void {
     database.exec(
       "ALTER TABLE activation_leases ADD COLUMN runtime TEXT NOT NULL DEFAULT 'codex';",
     );
+  }
+}
+
+function createActivationLeasesTable(database: DatabaseSync): void {
+  database.exec(`
+    CREATE TABLE IF NOT EXISTS activation_leases (
+      prompt_event_id TEXT PRIMARY KEY REFERENCES decisions(event_id),
+      runtime TEXT NOT NULL,
+      activation_lease_digest TEXT NOT NULL UNIQUE,
+      run_id TEXT NOT NULL,
+      work_item_id TEXT NOT NULL,
+      skill_version_id TEXT NOT NULL,
+      issued_at TEXT NOT NULL,
+      expires_at TEXT NOT NULL,
+      consumed_at TEXT
+    ) STRICT;
+  `);
+}
+
+// Earlier databases allowed one lease per work item, but one turn can carry several prompts.
+function allowSeveralLeasesPerWorkItem(database: DatabaseSync): void {
+  const row = database
+    .prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'activation_leases'")
+    .get();
+  if (row === undefined || !/UNIQUE\s*\(\s*run_id/iu.test(requiredString(row, "sql"))) return;
+  const columns =
+    "prompt_event_id, runtime, activation_lease_digest, run_id, work_item_id, skill_version_id, issued_at, expires_at, consumed_at";
+  database.exec("BEGIN IMMEDIATE;");
+  try {
+    database.exec("ALTER TABLE activation_leases RENAME TO activation_leases_previous;");
+    createActivationLeasesTable(database);
+    database.exec(`
+      INSERT INTO activation_leases(${columns})
+        SELECT ${columns} FROM activation_leases_previous ORDER BY rowid;
+      DROP TABLE activation_leases_previous;
+    `);
+    database.exec("COMMIT;");
+  } catch (error: unknown) {
+    if (database.isTransaction) database.exec("ROLLBACK;");
+    throw error;
+  }
+}
+
+function ensureOutboxRejectionColumns(database: DatabaseSync): void {
+  const columns = database.prepare("PRAGMA table_info(outbox)").all();
+  for (const name of ["rejected_at", "rejection_reason"]) {
+    if (columns.some((row) => row["name"] === name)) continue;
+    database.exec(`ALTER TABLE outbox ADD COLUMN ${name} TEXT;`);
   }
 }
 
@@ -236,7 +285,9 @@ export class LocalJournal {
 
   constructor(input: LocalJournalInput) {
     this.#database = new DatabaseSync(input.path);
-    this.#database.exec("PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON;");
+    this.#database.exec(
+      "PRAGMA busy_timeout = 2000; PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON;",
+    );
     this.#database.exec(`
       CREATE TABLE IF NOT EXISTS decisions (
         event_id TEXT PRIMARY KEY,
@@ -251,6 +302,7 @@ export class LocalJournal {
     ensureDecisionColumn(this.#database, "envelope_digest");
     ensureDecisionColumn(this.#database, "evidence_handle");
     ensureDecisionColumn(this.#database, "evidence_digest");
+    ensureDecisionColumn(this.#database, "evidence_removed_at");
     this.#database.exec(`
       CREATE TABLE IF NOT EXISTS event_receipts (
         event_id TEXT PRIMARY KEY,
@@ -286,20 +338,6 @@ export class LocalJournal {
         created_at TEXT NOT NULL,
         acknowledged_at TEXT
       ) STRICT;
-      CREATE TABLE IF NOT EXISTS activation_leases (
-        prompt_event_id TEXT PRIMARY KEY REFERENCES decisions(event_id),
-        runtime TEXT NOT NULL,
-        activation_lease_digest TEXT NOT NULL UNIQUE,
-        run_id TEXT NOT NULL,
-        work_item_id TEXT NOT NULL,
-        skill_version_id TEXT NOT NULL,
-        issued_at TEXT NOT NULL,
-        expires_at TEXT NOT NULL,
-        consumed_at TEXT,
-        UNIQUE (run_id, work_item_id)
-      ) STRICT;
-      CREATE INDEX IF NOT EXISTS activation_leases_consumed_work_item
-        ON activation_leases(run_id, work_item_id, consumed_at);
       CREATE TABLE IF NOT EXISTS late_advisories (
         evaluation_id TEXT PRIMARY KEY,
         event_id TEXT NOT NULL,
@@ -308,12 +346,23 @@ export class LocalJournal {
         advisory_json TEXT NOT NULL
       ) STRICT;
     `);
+    createActivationLeasesTable(this.#database);
     ensureActivationLeaseRuntimeColumn(this.#database);
+    allowSeveralLeasesPerWorkItem(this.#database);
+    ensureOutboxRejectionColumns(this.#database);
     ensurePolicyBundleColumn(this.#database);
     ensureCompletionAttemptRetryBudgetColumn(this.#database);
     this.#database.exec(`
       CREATE INDEX IF NOT EXISTS completion_attempts_by_retry_budget
         ON completion_attempts(run_id, retry_budget_id, attempt);
+      CREATE INDEX IF NOT EXISTS decisions_by_age ON decisions(created_at);
+      CREATE INDEX IF NOT EXISTS decisions_by_evidence ON decisions(evidence_handle);
+      CREATE INDEX IF NOT EXISTS activation_leases_consumed_work_item
+        ON activation_leases(run_id, work_item_id, consumed_at);
+      DELETE FROM outbox WHERE acknowledged_at IS NOT NULL;
+      -- A restart can follow an upgrade of either side, so rejected records get one new try.
+      UPDATE outbox SET rejected_at = NULL, rejection_reason = NULL
+        WHERE rejected_at IS NOT NULL;
     `);
   }
 
@@ -382,7 +431,7 @@ export class LocalJournal {
       }
       this.#database.exec("COMMIT;");
     } catch (error: unknown) {
-      this.#database.exec("ROLLBACK;");
+      if (this.#database.isTransaction) this.#database.exec("ROLLBACK;");
       throw error;
     }
 
@@ -410,7 +459,7 @@ export class LocalJournal {
         .run(input.eventId, input.envelopeDigest, input.receivedAt);
       this.#database.exec("COMMIT;");
     } catch (error: unknown) {
-      this.#database.exec("ROLLBACK;");
+      if (this.#database.isTransaction) this.#database.exec("ROLLBACK;");
       throw error;
     }
     const receipt = this.eventReceiptFor(input.eventId);
@@ -447,6 +496,7 @@ export class LocalJournal {
           decisions.evidence_handle,
           decisions.evidence_digest,
           decisions.outbox_id,
+          decisions.created_at,
           ${activationLeaseSelect()}
         FROM decisions
         LEFT JOIN activation_leases
@@ -458,6 +508,7 @@ export class LocalJournal {
     const activationLease = storedActivationLease(row);
     return {
       eventId: requiredString(row, "event_id"),
+      committedAt: requiredString(row, "created_at"),
       decision: parseJson(requiredString(row, "decision_json")),
       envelopeDigest: requiredString(row, "envelope_digest"),
       evidence: {
@@ -469,10 +520,12 @@ export class LocalJournal {
     };
   }
 
+  /** Undefined for an unknown event and for one whose evidence passed the retention limits. */
   evidenceFor(eventId: string): DecisionEvidenceReference | undefined {
     const row = this.#database
       .prepare(
-        "SELECT evidence_handle, evidence_digest FROM decisions WHERE event_id = ?",
+        `SELECT evidence_handle, evidence_digest FROM decisions
+        WHERE event_id = ? AND evidence_removed_at IS NULL`,
       )
       .get(eventId);
     if (row === undefined) return undefined;
@@ -630,7 +683,7 @@ export class LocalJournal {
     z.number().int().min(1).max(100).parse(limit);
     return this.#database
       .prepare(
-        "SELECT id, event_id, payload_json, created_at FROM outbox WHERE acknowledged_at IS NULL ORDER BY created_at, id LIMIT ?",
+        "SELECT id, event_id, payload_json, created_at FROM outbox WHERE rejected_at IS NULL ORDER BY rowid LIMIT ?",
       )
       .all(limit)
       .map((row) => ({
@@ -641,12 +694,18 @@ export class LocalJournal {
       }));
   }
 
+  // The decision keeps its outbox ID, so an uploaded record leaves nothing worth storing.
   acknowledge(id: string): void {
+    this.#database.prepare("DELETE FROM outbox WHERE id = ?").run(id);
+  }
+
+  // A record the control plane will never accept stays on disk but stops blocking the queue.
+  rejectOutboxRecord(input: { readonly id: string; readonly reason: string }): void {
     this.#database
       .prepare(
-        "UPDATE outbox SET acknowledged_at = COALESCE(acknowledged_at, ?) WHERE id = ?",
+        "UPDATE outbox SET rejected_at = COALESCE(rejected_at, ?), rejection_reason = COALESCE(rejection_reason, ?) WHERE id = ?",
       )
-      .run(new Date().toISOString(), id);
+      .run(new Date().toISOString(), input.reason, input.id);
   }
 
   recordLateAdvisory(input: StoredLateAdvisory): void {
@@ -753,7 +812,9 @@ export class LocalJournal {
       .prepare(
         `SELECT ${activationLeaseSelect()}
         FROM activation_leases
-        WHERE run_id = ? AND work_item_id = ? AND consumed_at IS NOT NULL`,
+        WHERE run_id = ? AND work_item_id = ? AND consumed_at IS NOT NULL
+        ORDER BY consumed_at DESC, rowid DESC
+        LIMIT 1`,
       )
       .get(input.runId, input.workItemId);
     return row === undefined ? undefined : storedActivationLease(row);

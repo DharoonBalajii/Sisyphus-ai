@@ -59,11 +59,14 @@ function execution(skill: SkillRegistryEntry, index: number) {
 }
 
 describe("FileSkillRegistry persistence", () => {
-  it("recovers a valid 49-skill registry with an interrupted trailing write", async () => {
-    const root = await temporaryRegistry(`${await baselineRegistry()}\n{\"interrupted\":true}`);
+  it("recovers the bundled registry with an interrupted trailing write", async () => {
+    const baseline = await baselineRegistry();
+    const { entries } = JSON.parse(baseline) as { entries: unknown[] };
+    const root = await temporaryRegistry(`${baseline}\n{\"interrupted\":true}`);
     const registry = new FileSkillRegistry(root);
 
-    await expect(registry.list()).resolves.toHaveLength(49);
+    expect(entries.length).toBeGreaterThanOrEqual(69);
+    await expect(registry.list()).resolves.toHaveLength(entries.length);
 
     const recovered = await readFile(join(root, "registry", "skills.json"), "utf8");
     expect(() => JSON.parse(recovered)).not.toThrow();

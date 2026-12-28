@@ -1,29 +1,37 @@
 import { parseOrchestratorConfiguration } from "./config.js";
+import { abortableDelay } from "./failures.js";
 import { EngineeringOrchestrator } from "./orchestrator.js";
 
 const configuration = parseOrchestratorConfiguration(process.env);
 const orchestrator = new EngineeringOrchestrator(configuration);
 
-let stopping = false;
+const idle = new AbortController();
+const running = new AbortController();
+
+/** The first signal finishes current tasks and takes no new ones. A second one stops the agents too. */
+function stop(): void {
+  if (idle.signal.aborted) {
+    running.abort(new Error("The orchestrator was asked to stop now."));
+    return;
+  }
+  idle.abort(new Error("The orchestrator is stopping."));
+  process.stderr.write("Sisyphus is finishing the current work. Send the signal again to stop now.\n");
+}
 
 async function loop(): Promise<void> {
-  while (!stopping) {
+  while (!idle.signal.aborted) {
+    let worked = false;
     try {
-      const worked = await orchestrator.runOnce();
-      if (!worked) await wait(configuration.pollMilliseconds);
+      worked = await orchestrator.runOnce(running.signal);
     } catch (error: unknown) {
       const message = error instanceof Error ? error.message : "Unknown orchestrator failure.";
       process.stderr.write(`Sisyphus engineering orchestrator: ${message}\n`);
-      await wait(configuration.pollMilliseconds);
     }
+    if (!worked) await abortableDelay(configuration.pollMilliseconds, idle.signal).catch(() => undefined);
   }
 }
 
-process.once("SIGINT", () => { stopping = true; });
-process.once("SIGTERM", () => { stopping = true; });
+process.on("SIGINT", stop);
+process.on("SIGTERM", stop);
 
-await loop();
-
-function wait(milliseconds: number): Promise<void> {
-  return new Promise((resolvePromise) => setTimeout(resolvePromise, milliseconds));
-}
+await Promise.all(Array.from({ length: configuration.maxParallelTasks }, () => loop()));

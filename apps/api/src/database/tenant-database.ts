@@ -43,6 +43,7 @@ import {
   evaluateCloudQuarantineWindow,
   quarantineCandidateSkillVersionIds,
 } from "../quarantine-window.js";
+import { findRun, lockActiveDevice, storeNewestRun } from "./ingest-queries.js";
 import * as schema from "./schema.js";
 import { latestMigrationTimestamp } from "./migrate.js";
 
@@ -1246,22 +1247,7 @@ export class PostgresTenantDatabase {
     return this.withTenant({
       tenantId: input.tenantId,
       operation: async (transaction) => {
-        const activeDevices = await transaction
-          .select({ id: schema.devices.id })
-          .from(schema.devices)
-          .where(
-            and(
-              eq(schema.devices.tenantId, input.tenantId),
-              eq(schema.devices.id, input.deviceId),
-              eq(
-                schema.devices.adapterInstallationId,
-                input.adapterInstallationId,
-              ),
-              isNull(schema.devices.revokedAt),
-            ),
-          )
-          .limit(1)
-          .for("share");
+        const activeDevices = await lockActiveDevice(transaction, input);
         if (activeDevices[0] === undefined) {
           throw new PostgresInactiveDeviceError();
         }
@@ -1335,19 +1321,9 @@ export class PostgresTenantDatabase {
                   startedAt: new Date(record.payload.occurredAt),
                   completedAt: new Date(record.payload.occurredAt),
                 };
-                const storedRuns = await transaction
-                  .insert(schema.runs)
-                  .values(runValues)
-                  .onConflictDoUpdate({
-                    target: [
-                      schema.runs.tenantId,
-                      schema.runs.runtimeRunId,
-                      schema.runs.workItemId,
-                    ],
-                    set: runValues,
-                  })
-                  .returning({ id: schema.runs.id });
-                const run = storedRuns[0];
+                const [stored] = await storeNewestRun(transaction, runValues);
+                // A late completion leaves the run alone, but its evaluation is still evidence.
+                const run = stored ?? (await findRun(transaction, runValues))[0];
                 if (run !== undefined) {
                   await transaction.insert(schema.evaluations).values({
                     tenantId: input.tenantId,
@@ -1398,30 +1374,33 @@ export class PostgresTenantDatabase {
           const quarantineCandidates = quarantineCandidateSkillVersionIds(
             acceptedRecords,
           );
-          const completionHistory =
+          const completionRows =
             quarantineCandidates.length === 0
               ? []
-              : (
-                  await transaction
-                    .select({
-                      sourceRecordId: schema.ingestEvents.sourceRecordId,
-                      eventId: schema.ingestEvents.eventId,
-                      payload: schema.ingestEvents.payload,
-                    })
-                    .from(schema.ingestEvents)
-                    .where(
-                      and(
-                        eq(schema.ingestEvents.tenantId, input.tenantId),
-                        sql`${schema.ingestEvents.payload} ->> 'kind' = 'completion'`,
-                      ),
-                    )
-                ).map((row) =>
-                  CloudSupervisionEnvelopeSchema.parse({
-                    id: row.sourceRecordId,
-                    eventId: row.eventId,
-                    payload: row.payload,
-                  }),
-                );
+              : await transaction
+                  .select({
+                    sourceRecordId: schema.ingestEvents.sourceRecordId,
+                    eventId: schema.ingestEvents.eventId,
+                    payload: schema.ingestEvents.payload,
+                    acceptedAt: schema.ingestEvents.acceptedAt,
+                  })
+                  .from(schema.ingestEvents)
+                  .where(
+                    and(
+                      eq(schema.ingestEvents.tenantId, input.tenantId),
+                      sql`${schema.ingestEvents.payload} ->> 'kind' = 'completion'`,
+                    ),
+                  );
+          const completionHistory = completionRows.map((row) =>
+            CloudSupervisionEnvelopeSchema.parse({
+              id: row.sourceRecordId,
+              eventId: row.eventId,
+              payload: row.payload,
+            }),
+          );
+          const acceptedAtByEventId = new Map(
+            completionRows.map((row) => [row.eventId, row.acceptedAt.toISOString()]),
+          );
           const transitionRows =
             quarantineCandidates.length === 0
               ? []
@@ -1457,6 +1436,7 @@ export class PostgresTenantDatabase {
               records: completionHistory,
               transitions,
               skillVersionId,
+              acceptedAtByEventId,
             });
             if (
               !window.shouldQuarantine ||

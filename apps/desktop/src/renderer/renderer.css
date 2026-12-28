@@ -1,5 +1,10 @@
+html:root {
+  color-scheme: light;
+}
+
 html,
 body {
+  background: #f6f6f7;
   min-width: 900px;
   min-height: 640px;
   overflow: auto;
@@ -144,4 +149,427 @@ select {
   color: #f43f5e;
   background: #172337;
   border-radius: 6px;
+}
+
+/* The colors of the dashboard on the other tab. */
+.desktop-shell {
+  color-scheme: light;
+  --desktop-tabs-height: 46px;
+  --canvas: #f6f6f7;
+  --surface-1: #ffffff;
+  --surface-2: #ffffff;
+  --surface-3: #ededf0;
+  --text: #1f2024;
+  --muted: #74757c;
+  --muted-strong: #5c5d64;
+  --text-primary: var(--text);
+  --text-secondary: var(--muted-strong);
+  --text-muted: var(--muted);
+  --accent: #7410d8;
+  --accent-hover: #6309bd;
+  --accent-soft: #f1e6fd;
+  --ai-accent: #7410d8;
+  --good: #0f6b47;
+  --good-soft: #e2f4ec;
+  --warning: #8a4b00;
+  --warning-soft: #fdf0dc;
+  --danger: #b3173d;
+  --danger-soft: #fdeaee;
+  min-height: 100vh;
+  color: var(--text);
+  background: var(--canvas);
+}
+
+.desktop-tabs {
+  position: sticky;
+  z-index: 40;
+  top: 0;
+  height: var(--desktop-tabs-height);
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  padding: 0 16px;
+  background: var(--surface-2);
+}
+
+.desktop-tabs__logo {
+  width: 26px;
+  height: 26px;
+  margin-right: 10px;
+}
+
+.desktop-tabs button {
+  height: 30px;
+  padding: 0 12px;
+  color: var(--text-secondary);
+  background: transparent;
+  border: 0;
+  border-radius: var(--radius-sm);
+  cursor: pointer;
+  font-family: inherit;
+  font-size: 12.5px;
+  font-weight: 500;
+}
+
+.desktop-tabs button:hover {
+  color: var(--text);
+}
+
+.desktop-tabs button[aria-current="page"] {
+  color: var(--text);
+  background: var(--accent-soft);
+}
+
+.desktop-tabs__busy {
+  color: var(--ai-accent);
+}
+
+.desktop-shell .reference-dashboard {
+  min-height: calc(100vh - var(--desktop-tabs-height));
+}
+
+.desktop-shell .reference-main,
+.desktop-shell .reference-build-screen {
+  min-height: calc(100vh - 70px - var(--desktop-tabs-height));
+}
+
+.desktop-shell .reference-sidebar {
+  top: var(--desktop-tabs-height);
+  height: calc(100vh - var(--desktop-tabs-height));
+}
+
+.local-run {
+  display: grid;
+  grid-template-columns: 380px minmax(0, 1fr);
+  align-items: start;
+  gap: 20px;
+  max-width: 1280px;
+  margin: 0 auto;
+  padding: 20px;
+}
+
+.local-run[hidden] {
+  display: none;
+}
+
+.local-run h1,
+.local-run h2,
+.local-run h3,
+.local-run p {
+  margin: 0;
+}
+
+.local-run h1 {
+  font-size: 18px;
+  font-weight: 600;
+}
+
+.local-run h2 {
+  font-size: 15px;
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+
+.local-run h3 {
+  color: var(--text-secondary);
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.local-run small {
+  color: var(--text-secondary);
+  font-size: 11.5px;
+  overflow-wrap: anywhere;
+}
+
+.local-run ul,
+.local-run ol {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.local-run__form,
+.local-run__card {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  padding: 20px;
+  background: var(--surface-1);
+  border-radius: var(--radius-md);
+}
+
+.local-run__card {
+  gap: 10px;
+}
+
+.local-run__progress {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  user-select: text;
+}
+
+.local-run__field {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin: 0;
+  padding: 0;
+  border: 0;
+}
+
+.local-run__field > span,
+.local-run__field > legend {
+  padding: 0;
+  font-weight: 550;
+}
+
+.local-run__field > legend {
+  margin-bottom: 6px;
+}
+
+.local-run textarea,
+.local-run input[type="number"],
+.local-run__project {
+  width: 100%;
+  padding: 9px 11px;
+  color: var(--text);
+  background: var(--canvas);
+  border: 0;
+  border-radius: var(--radius-sm);
+  font: inherit;
+}
+
+.local-run textarea {
+  resize: vertical;
+}
+
+.local-run__project {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 2px;
+  text-align: left;
+  cursor: pointer;
+}
+
+.local-run__choice {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  min-height: 26px;
+}
+
+.local-run__choice small {
+  margin-left: auto;
+}
+
+.local-run input[type="checkbox"] {
+  width: 15px;
+  height: 15px;
+  margin: 0;
+  accent-color: var(--ai-accent);
+}
+
+.local-run details {
+  display: grid;
+  gap: 12px;
+}
+
+.local-run summary {
+  color: var(--text-secondary);
+  cursor: pointer;
+}
+
+.local-run__more[open] summary {
+  margin-bottom: 12px;
+}
+
+.local-run__more > .local-run__field,
+.local-run__pair {
+  margin-bottom: 12px;
+}
+
+.local-run__pair {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 12px;
+}
+
+.local-run__missing {
+  display: grid;
+  gap: 8px;
+  padding-top: 8px;
+  user-select: text;
+}
+
+.local-run__missing li {
+  display: flex;
+  flex-direction: column;
+}
+
+.local-run button {
+  font-family: inherit;
+}
+
+.local-run__quiet,
+.local-run__stop,
+.local-run__branch button {
+  align-self: flex-start;
+  flex: 0 0 auto;
+  min-height: 30px;
+  padding: 0 12px;
+  color: var(--text);
+  background: var(--surface-3);
+  border: 0;
+  border-radius: var(--radius-sm);
+  cursor: pointer;
+}
+
+.local-run__start {
+  min-height: 40px;
+  color: #ffffff;
+  background: var(--accent);
+  border: 0;
+  border-radius: var(--radius-sm);
+  cursor: pointer;
+  font-weight: 600;
+}
+
+.local-run__start:hover:not(:disabled) {
+  background: var(--accent-hover);
+}
+
+.local-run button:disabled {
+  cursor: default;
+  opacity: 0.5;
+}
+
+.desktop-shell :is(button, input, textarea, summary):focus-visible {
+  outline: 2px solid var(--ai-accent);
+  outline-offset: 2px;
+}
+
+.local-run p.local-run__problem,
+.local-run small.local-run__problem {
+  padding: 9px 11px;
+  color: var(--danger);
+  background: var(--danger-soft);
+  border-radius: var(--radius-sm);
+  overflow-wrap: anywhere;
+}
+
+.local-run__headline {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.local-run__headline > div {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.local-run__verdict,
+.local-run__status {
+  padding: 3px 9px;
+  color: var(--text-secondary);
+  background: var(--surface-3);
+  border-radius: 999px;
+  font-size: 11.5px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.local-run__verdict--active,
+.local-run__status--in-progress {
+  color: var(--ai-accent);
+  background: var(--accent-soft);
+}
+
+.local-run__verdict--good,
+.local-run__status--passed {
+  color: var(--good);
+  background: var(--good-soft);
+}
+
+.local-run__verdict--warning,
+.local-run__status--blocked {
+  color: var(--warning);
+  background: var(--warning-soft);
+}
+
+.local-run__verdict--danger,
+.local-run__status--failed {
+  color: var(--danger);
+  background: var(--danger-soft);
+}
+
+.local-run__branch {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 12px;
+  background: var(--good-soft);
+  border-radius: var(--radius-sm);
+}
+
+.local-run__branch > div,
+.local-run__packages li > div,
+.local-run__earlier li {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  overflow-wrap: anywhere;
+}
+
+.local-run__packages,
+.local-run__earlier {
+  display: grid;
+  gap: 10px;
+}
+
+.local-run__packages li {
+  display: grid;
+  grid-template-columns: 74px minmax(0, 1fr);
+  align-items: start;
+  gap: 10px;
+}
+
+.local-run__status {
+  justify-self: start;
+}
+
+.local-run__log {
+  max-height: 340px;
+  display: grid;
+  gap: 6px;
+  overflow: auto;
+}
+
+.local-run__log li {
+  display: grid;
+  grid-template-columns: 84px minmax(0, 1fr);
+  gap: 10px;
+  overflow-wrap: anywhere;
+}
+
+.local-run__log time {
+  color: var(--text-muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.local-run__earlier strong {
+  display: -webkit-box;
+  overflow: hidden;
+  font-weight: 500;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
 }

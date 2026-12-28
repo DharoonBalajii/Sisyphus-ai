@@ -1,0 +1,298 @@
+{
+  "version": "2.2.3",
+  "name": "ecc",
+  "description": "Skills chosen from affaan-m/ECC, copied without changes. The categories, phases and tags in this file are set by Sisyphus.",
+  "repository": "https://github.com/affaan-m/ECC",
+  "revision": "1ac9ecb1785281ed310d049b8561e09f8df6888e",
+  "license": "MIT",
+  "copyright": "Copyright (c) 2026 Affaan Mustafa",
+  "skills": [
+    {
+      "name": "api-design",
+      "path": "api-design/SKILL.md",
+      "category": "design",
+      "phase": "build",
+      "description": "REST API design patterns including resource naming, status codes, pagination, filtering, error responses, versioning, and rate limiting for production APIs. Use when designing or reviewing REST endpoints, resource names, status codes, pagination, or versioning.",
+      "tags": [
+        "api",
+        "rest",
+        "http",
+        "pagination",
+        "versioning",
+        "rate-limiting"
+      ]
+    },
+    {
+      "name": "backend-patterns",
+      "path": "backend-patterns/SKILL.md",
+      "category": "backend",
+      "phase": "build",
+      "description": "Backend architecture patterns, API design, database optimization, and server-side best practices for Node.js, Express, and Next.js API routes. Use when building or reviewing Node.js, Express, or Next.js API routes and their data access.",
+      "tags": [
+        "backend",
+        "nodejs",
+        "express",
+        "nextjs",
+        "api",
+        "caching"
+      ]
+    },
+    {
+      "name": "frontend-patterns",
+      "path": "frontend-patterns/SKILL.md",
+      "category": "frontend",
+      "phase": "build",
+      "description": "Frontend development patterns for React, Next.js, state management, performance optimization, and UI best practices. Use when building or reviewing React or Next.js components, state, or render performance.",
+      "tags": [
+        "frontend",
+        "react",
+        "nextjs",
+        "state-management",
+        "performance"
+      ]
+    },
+    {
+      "name": "frontend-a11y",
+      "path": "frontend-a11y/SKILL.md",
+      "category": "frontend",
+      "phase": "build",
+      "description": "Accessibility patterns for React and Next.js — semantic HTML, ARIA attributes, form labeling, keyboard navigation, focus management, and screen reader support. Use when building or reviewing forms, modals, dropdowns, tooltips, or tabs, fixing a11y lint or code-review findings, or wiring up keyboard navigation and focus management.",
+      "tags": [
+        "accessibility",
+        "a11y",
+        "aria",
+        "keyboard",
+        "forms",
+        "react"
+      ],
+      "credits": "Contributed by the ECC community (upstream metadata: origin: community)."
+    },
+    {
+      "name": "react-patterns",
+      "path": "react-patterns/SKILL.md",
+      "category": "frontend",
+      "phase": "build",
+      "description": "React 18/19 patterns including hooks discipline, server/client component boundaries, Suspense + error boundaries, form actions, data fetching, state management decision trees, and accessibility-first composition. Use when writing or reviewing React components.",
+      "tags": [
+        "react",
+        "hooks",
+        "server-components",
+        "suspense",
+        "forms"
+      ]
+    },
+    {
+      "name": "react-testing",
+      "path": "react-testing/SKILL.md",
+      "category": "quality",
+      "phase": "test",
+      "description": "React component testing with React Testing Library, Vitest/Jest, MSW for network mocking, accessibility assertions with axe, and the decision boundary between component tests and Playwright/Cypress end-to-end runs. Use when writing or fixing tests for React components, hooks, or pages.",
+      "tags": [
+        "react",
+        "testing",
+        "testing-library",
+        "vitest",
+        "jest",
+        "msw"
+      ]
+    },
+    {
+      "name": "typescript-patterns",
+      "path": "typescript-patterns/SKILL.md",
+      "category": "development",
+      "phase": "build",
+      "description": "TypeScript patterns for strict, type-safe, maintainable code in modern TypeScript and JavaScript applications. Covers strict compiler configuration, type design, narrowing, discriminated unions, generics, async and error handling, module boundaries, dependency hygiene, and type-level testing. Use when writing or reviewing TypeScript or JavaScript code.",
+      "tags": [
+        "typescript",
+        "javascript",
+        "types",
+        "generics",
+        "tsconfig"
+      ]
+    },
+    {
+      "name": "python-patterns",
+      "path": "python-patterns/SKILL.md",
+      "category": "development",
+      "phase": "build",
+      "description": "Pythonic idioms, PEP 8 standards, type hints, and best practices for building robust, efficient, and maintainable Python applications. Use when writing or reviewing Python code and idiomatic structure, typing, or PEP 8 is in question.",
+      "tags": [
+        "python",
+        "pep8",
+        "typing",
+        "idioms"
+      ]
+    },
+    {
+      "name": "python-testing",
+      "path": "python-testing/SKILL.md",
+      "category": "quality",
+      "phase": "test",
+      "description": "Python testing strategies using pytest, TDD methodology, fixtures, mocking, parametrization, and coverage requirements. Use when writing pytest tests — fixtures, mocks, parametrization, or coverage.",
+      "tags": [
+        "python",
+        "pytest",
+        "testing",
+        "fixtures",
+        "mocking",
+        "coverage"
+      ]
+    },
+    {
+      "name": "golang-patterns",
+      "path": "golang-patterns/SKILL.md",
+      "category": "development",
+      "phase": "build",
+      "description": "Idiomatic Go patterns, best practices, and conventions for building robust, efficient, and maintainable Go applications. Use when writing or reviewing Go code and idiomatic structure or conventions are in question.",
+      "tags": [
+        "golang",
+        "go",
+        "concurrency",
+        "interfaces"
+      ]
+    },
+    {
+      "name": "postgres-patterns",
+      "path": "postgres-patterns/SKILL.md",
+      "category": "data",
+      "phase": "build",
+      "description": "PostgreSQL database patterns for query optimization, schema design, indexing, and security. Based on Supabase best practices. Use when designing PostgreSQL schemas, indexes, or RLS policies, or when a query is too slow.",
+      "tags": [
+        "postgres",
+        "sql",
+        "indexing",
+        "rls",
+        "schema",
+        "query-optimization"
+      ],
+      "credits": "Based on Supabase Agent Skills (credit: Supabase team, MIT License)."
+    },
+    {
+      "name": "database-migrations",
+      "path": "database-migrations/SKILL.md",
+      "category": "data",
+      "phase": "build",
+      "description": "Safe, reversible database migration patterns: forward-only production changes, expand-contract zero-downtime renames, concurrent indexes, batched backfills, and per-tool workflows for PostgreSQL, Prisma, Drizzle, Kysely, Django, and golang-migrate. Use when writing a schema or data migration, adding a column or index to a large table, planning a rollback, or preparing a zero-downtime deploy.",
+      "tags": [
+        "database",
+        "migrations",
+        "postgres",
+        "prisma",
+        "drizzle",
+        "zero-downtime",
+        "rollback"
+      ]
+    },
+    {
+      "name": "deployment-patterns",
+      "path": "deployment-patterns/SKILL.md",
+      "category": "infra",
+      "phase": "build",
+      "description": "Deployment workflows, CI/CD pipeline patterns, Docker containerization, health checks, rollback strategies, and production readiness checklists for web applications. Use when setting up CI/CD, containerizing an app, or checking production readiness before a release.",
+      "tags": [
+        "deployment",
+        "docker",
+        "cicd",
+        "health-checks",
+        "rollback"
+      ]
+    },
+    {
+      "name": "e2e-testing",
+      "path": "e2e-testing/SKILL.md",
+      "category": "quality",
+      "phase": "test",
+      "description": "Playwright E2E testing patterns, Page Object Model, configuration, CI/CD integration, artifact management, and flaky test strategies. Use when writing Playwright tests, structuring page objects, or fixing flaky E2E runs in CI.",
+      "tags": [
+        "e2e",
+        "playwright",
+        "testing",
+        "flaky-tests",
+        "page-objects"
+      ]
+    },
+    {
+      "name": "error-handling",
+      "path": "error-handling/SKILL.md",
+      "category": "development",
+      "phase": "build",
+      "description": "Patterns for robust error handling across TypeScript, Python, and Go. Covers typed errors, error boundaries, retries, circuit breakers, and user-facing error messages. Use when designing error types, retries, circuit breakers, or user-facing failure messages in TypeScript, Python, or Go.",
+      "tags": [
+        "error-handling",
+        "retries",
+        "circuit-breaker",
+        "resilience"
+      ]
+    },
+    {
+      "name": "security-review",
+      "path": "security-review/SKILL.md",
+      "category": "security",
+      "phase": "review",
+      "description": "Security review checklist and patterns for adding authentication, handling user input, managing secrets, creating API endpoints, or implementing payment and sensitive features.",
+      "tags": [
+        "security",
+        "authentication",
+        "secrets",
+        "input-validation",
+        "xss",
+        "csrf",
+        "sql-injection"
+      ]
+    },
+    {
+      "name": "ai-regression-testing",
+      "path": "ai-regression-testing/SKILL.md",
+      "category": "quality",
+      "phase": "test",
+      "description": "Regression testing strategies for AI-assisted development. Sandbox-mode API testing without database dependencies, automated bug-check workflows, and patterns to catch AI blind spots where the same model writes and reviews code. Use when adding regression coverage to AI-assisted code, or when the same model both wrote and reviewed a change.",
+      "tags": [
+        "regression",
+        "testing",
+        "ai-generated-code",
+        "api"
+      ]
+    },
+    {
+      "name": "change-impact",
+      "path": "change-impact/SKILL.md",
+      "category": "quality",
+      "phase": "review",
+      "description": "Perform evidence-backed impact analysis before changing code, data, interfaces, or governance documents, then compare the planned impact with the actual diff after implementation. Covers call paths, data and schema, API contracts, tests, documentation, ADRs, deployment, migration, and rollback. Use for cross-module or high-risk changes, database migrations, authentication, public interfaces, blast-radius questions, pre-change checks, and post-implementation alignment.",
+      "tags": [
+        "impact-analysis",
+        "legacy",
+        "refactoring",
+        "compatibility",
+        "rollback"
+      ]
+    },
+    {
+      "name": "mcp-server-patterns",
+      "path": "mcp-server-patterns/SKILL.md",
+      "category": "ai",
+      "phase": "build",
+      "description": "Build MCP servers with Node/TypeScript SDK — tools, resources, prompts, Zod validation, stdio vs Streamable HTTP. Use Context7 or official MCP docs for latest API. Use when building or debugging an MCP server — tools, resources, prompts, validation, or transport choice.",
+      "tags": [
+        "mcp",
+        "tools",
+        "typescript",
+        "zod",
+        "stdio"
+      ]
+    },
+    {
+      "name": "iterative-retrieval",
+      "path": "iterative-retrieval/SKILL.md",
+      "category": "ai",
+      "phase": "plan",
+      "description": "Pattern for progressively refining context retrieval to solve the subagent context problem. Use when a subagent lacks the context it needs and retrieval must be refined across passes.",
+      "tags": [
+        "context",
+        "retrieval",
+        "subagents",
+        "multi-agent"
+      ]
+    }
+  ]
+}

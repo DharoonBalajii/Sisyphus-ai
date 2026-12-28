@@ -1,18 +1,41 @@
 import { createServerClient } from "@supabase/ssr";
 import { type NextRequest, NextResponse } from "next/server";
+import { contentSecurityPolicy } from "./lib/content-security-policy";
+import type { HostedConfiguration } from "./lib/hosted-auth";
 import { loadHostedConfiguration } from "./lib/hosted-config";
 
-export async function middleware(request: NextRequest) {
-  let configuration;
-  try {
-    configuration = loadHostedConfiguration();
-  } catch {
-    return NextResponse.next({ request });
-  }
-  if (configuration.kind === "unconfigured") {
-    return NextResponse.next({ request });
-  }
+const contentSecurityPolicyHeader = "Content-Security-Policy";
 
+export async function middleware(request: NextRequest) {
+  const configuration = usableConfiguration();
+  const policy = contentSecurityPolicy({
+    development: process.env.NODE_ENV === "development",
+    nonce: crypto.randomUUID().replaceAll("-", ""),
+    supabaseUrl: configuration?.supabaseUrl,
+  });
+  // Next.js reads the nonce for its own scripts from this request header.
+  request.headers.set(contentSecurityPolicyHeader, policy);
+  const response =
+    configuration === undefined
+      ? NextResponse.next({ request })
+      : await refreshSession(request, configuration);
+  response.headers.set(contentSecurityPolicyHeader, policy);
+  return response;
+}
+
+function usableConfiguration() {
+  try {
+    const configuration = loadHostedConfiguration();
+    return configuration.kind === "configured" ? configuration : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+async function refreshSession(
+  request: NextRequest,
+  configuration: Extract<HostedConfiguration, { kind: "configured" }>,
+): Promise<NextResponse> {
   let response = NextResponse.next({ request });
   const supabase = createServerClient(
     configuration.supabaseUrl,

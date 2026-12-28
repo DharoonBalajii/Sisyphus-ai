@@ -192,7 +192,12 @@ export class ManagedCatalogPolicyProvider implements PolicyProvider {
             : { kind: "available" },
       });
     }
-    for (const candidate of this.#catalog.catalog.matchPrompt({ prompt: event.prompt })) {
+    // The catalog rejects an empty prompt, but a runtime can submit one.
+    const matches =
+      event.prompt.trim() === ""
+        ? []
+        : this.#catalog.catalog.matchPrompt({ prompt: event.prompt });
+    for (const candidate of matches) {
       const instruction = this.#catalog.instructionFor(
         event.capabilities.runtime,
         candidate.skillVersionId,

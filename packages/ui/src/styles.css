@@ -174,7 +174,7 @@ b {
 .skill-create-form label { display: grid; gap: 0.3rem; color: var(--text-secondary); }
 .skill-create-form textarea { min-height: 7rem; resize: vertical; }
 .button--quiet { background: var(--surface-raised) !important; color: var(--text-secondary) !important; outline: 1px solid var(--outline) !important; }
-.skills-toolbar { display: flex; align-items: end; gap: 0.7rem; flex-wrap: wrap; padding: 0.85rem; background: var(--surface); border-radius: 0.85rem; }
+.skills-toolbar { display: flex; align-items: flex-end; gap: 0.7rem; flex-wrap: wrap; padding: 0.85rem; background: var(--surface); border-radius: 0.85rem; }
 .skills-toolbar .skills-search { flex: 1 1 17rem; }
 .skills-filter { display: grid; gap: 0.35rem; color: var(--text-muted); font-size: 0.78rem; }
 .skills-filter select { min-width: 8rem; color: var(--text-primary); background: var(--surface-raised); border: 0; border-radius: 0.55rem; padding: 0.62rem; font: inherit; }
@@ -1639,7 +1639,6 @@ b {
 .reference-search-button svg,
 .reference-new-workspace svg,
 .reference-composer svg,
-.reference-stat-detail svg,
 .reference-usage-total svg,
 .reference-logs-heading svg,
 .reference-table-footer svg {
@@ -1650,9 +1649,7 @@ b {
 .reference-workspace {
   position: relative;
   display: grid;
-  grid-template-columns: minmax(0, 1fr) 18px;
   align-items: center;
-  gap: 6px;
   min-height: 73px;
   padding: 0 28px 21px 17px;
   color: #202126;
@@ -1666,11 +1663,6 @@ b {
   font-weight: 520;
   text-overflow: ellipsis;
   white-space: nowrap;
-}
-
-.reference-workspace svg {
-  width: 16px;
-  height: 16px;
 }
 
 .reference-workspace small {
@@ -1725,11 +1717,6 @@ b {
   color: #24252a;
   font-size: 15px;
   font-weight: 560;
-}
-
-.reference-nav p svg {
-  width: 15px;
-  height: 15px;
 }
 
 .reference-nav button,
@@ -1841,6 +1828,77 @@ b {
   background: #f2f2f3;
 }
 
+.reference-history-controls button:disabled {
+  color: #c4c5c9;
+  background: transparent;
+  cursor: default;
+  transform: none;
+}
+
+.reference-topbar-menu {
+  position: relative;
+}
+
+.reference-topbar-popover {
+  position: absolute;
+  z-index: 30;
+  top: calc(100% + 10px);
+  right: 0;
+  display: grid;
+  width: 340px;
+  max-height: min(460px, calc(100dvh - 100px));
+  gap: 3px;
+  overflow-y: auto;
+  padding: 8px;
+  background: #fff;
+  border-radius: 18px;
+  outline: 1px solid #ececef;
+  outline-offset: -1px;
+}
+
+.reference-topbar-popover--search {
+  right: auto;
+  left: 30px;
+}
+
+.reference-topbar-popover button {
+  display: grid;
+  gap: 2px;
+  min-width: 0;
+  padding: 9px 12px;
+  color: #292a2f;
+  background: transparent;
+  border-radius: 12px;
+  text-align: left;
+}
+
+.reference-topbar-popover button:hover {
+  background: #f4f4f5;
+}
+
+.reference-topbar-popover strong {
+  overflow: hidden;
+  font-size: 13px;
+  font-weight: 540;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.reference-topbar-popover small,
+.reference-topbar-popover span,
+.reference-topbar-popover time,
+.reference-topbar-popover p {
+  margin: 0;
+  overflow: hidden;
+  color: #74767d;
+  font-size: 12px;
+  text-overflow: ellipsis;
+}
+
+.reference-topbar-popover p {
+  padding: 9px 12px;
+}
+
 .reference-global-search {
   display: flex;
   align-items: center;
@@ -1920,6 +1978,17 @@ b {
 
 button.reference-avatar:hover {
   transform: scale(1.06);
+}
+
+.reference-worker-notice {
+  margin: 0;
+  padding: 10px 29px;
+  color: #ad4a34;
+  background: #fff9f7;
+  outline: 1px solid #f5d6ce;
+  outline-offset: -1px;
+  font-size: 13px;
+  overflow-wrap: anywhere;
 }
 
 .reference-main {
@@ -2004,7 +2073,6 @@ button.reference-avatar:hover {
   gap: 7px;
 }
 
-.reference-add-button,
 .reference-send-button {
   display: grid;
   width: 43px;
@@ -2016,21 +2084,11 @@ button.reference-avatar:hover {
   transition: background-color 150ms ease, transform 150ms ease;
 }
 
-.reference-add-button {
-  width: 43px;
-  height: 43px;
-  background: #efefef;
-  outline: 2px solid #139fed;
-  outline-offset: -2px;
-}
-
-.reference-add-button:hover,
 .reference-send-button:hover:not(:disabled) {
   background: #e5e5e7;
   transform: translateY(-1px);
 }
 
-.reference-add-button svg,
 .reference-send-button svg {
   width: 21px;
   height: 21px;
@@ -2221,6 +2279,11 @@ button.reference-avatar:hover {
   text-align: left;
 }
 
+.reference-composer > .reference-composer-message {
+  width: auto;
+  margin: 0 0 8px;
+}
+
 .reference-main--agents > .reference-composer,
 .reference-main--logs > .reference-composer {
   position: fixed;
@@ -2299,16 +2362,6 @@ button.reference-avatar:hover {
   font-weight: 560;
 }
 
-.reference-stat-card > button {
-  position: absolute;
-  top: 21px;
-  right: 20px;
-  color: #a5a6ab;
-  background: transparent;
-  font-size: 25px;
-  line-height: 1;
-}
-
 .reference-stat-card > strong {
   display: block;
   margin-top: 12px;
@@ -2326,36 +2379,12 @@ button.reference-avatar:hover {
   font-size: 14px;
 }
 
-.reference-stat-detail svg {
-  width: 19px;
-  height: 19px;
-}
-
 .reference-stat-detail--green {
   color: #2ab975;
 }
 
 .reference-stat-detail--red {
   color: #f04e54;
-}
-
-.reference-stat-card > svg {
-  position: absolute;
-  right: 25px;
-  bottom: 18px;
-  width: 112px;
-  height: 48px;
-  overflow: visible;
-}
-
-.reference-stat-card > svg path {
-  fill: none;
-  stroke: #29bd77;
-  stroke-width: 1.7;
-}
-
-.reference-stat-card:nth-child(2) > svg path {
-  stroke: #ef555c;
 }
 
 .reference-agents-grid {
@@ -2402,17 +2431,15 @@ button.reference-avatar:hover {
 
 .reference-agent-row {
   display: grid;
-  grid-template-columns: 24px 36px 1.25fr 1.2fr 1fr;
+  grid-template-columns: 60px 1.25fr 1.2fr 1fr;
   align-items: center;
   min-height: 56px;
   padding: 6px 18px;
 }
 
-.reference-row-grip {
-  color: #babcc1;
-  font-size: 13px;
-  letter-spacing: -2px;
-  transform: rotate(90deg);
+.reference-agent-row--found {
+  background: #f4f4f5;
+  border-radius: 12px;
 }
 
 .reference-agent-orb {
@@ -2859,6 +2886,10 @@ button.reference-avatar:hover {
     grid-template-columns: 190px minmax(0, 1fr);
   }
 
+  .reference-topbar-popover--search {
+    left: 15px;
+  }
+
   .reference-brand-row {
     padding: 0 13px;
   }
@@ -3072,7 +3103,6 @@ button.reference-avatar:hover {
 
   .reference-agent-head > span:first-child,
   .reference-agent-head > span:nth-child(3),
-  .reference-agent-row > .reference-row-grip,
   .reference-agent-row > span:nth-last-child(2) {
     display: none;
   }
@@ -3117,6 +3147,14 @@ button.reference-avatar:hover {
     padding-left: 10px;
     padding-right: 10px;
   }
+}
+
+.reference-dashboard.reference-dashboard--collapsed {
+  grid-template-columns: minmax(0, 1fr);
+}
+
+.reference-dashboard--collapsed .reference-main > .reference-composer {
+  left: 50%;
 }
 
 @media (prefers-reduced-motion: reduce) {
@@ -4199,7 +4237,7 @@ button.reference-avatar:hover {
   color: #8b8d95;
 }
 
-.reference-skill-table .reference-table-footer button {
+.reference-table-footer button {
   padding: 0;
   color: #66686f;
   background: transparent;
@@ -4208,11 +4246,11 @@ button.reference-avatar:hover {
   font: inherit;
 }
 
-.reference-skill-table .reference-table-footer button:hover:not(:disabled) {
+.reference-table-footer button:hover:not(:disabled) {
   color: #24252a;
 }
 
-.reference-skill-table .reference-table-footer button:disabled {
+.reference-table-footer button:disabled {
   cursor: default;
   opacity: 0.4;
 }
@@ -4226,10 +4264,54 @@ button.reference-avatar:hover {
   margin-top: 22px;
 }
 
+.reference-skill-sync-preview p[role="alert"] {
+  margin-top: 6px;
+  color: #ad4a34;
+}
+
 .reference-skills-attribution {
   margin: 15px 2px 0;
   color: #8a8b91;
   font-size: 12px;
+  overflow-wrap: anywhere;
+}
+
+/* This page reuses components of the dark theme on light cards. */
+.reference-skill-detail {
+  --text: #292a30;
+  --muted: #6f7077;
+  --muted-strong: #55565d;
+  --surface-1: #fff;
+  --surface-2: #f3f3f5;
+  --surface-3: #f3f3f5;
+  --outline: #e4e4e8;
+  --text-primary: var(--text);
+  --text-secondary: var(--muted-strong);
+  --text-muted: var(--muted);
+  --surface: var(--surface-1);
+  --surface-raised: var(--surface-2);
+  --good: #0f766e;
+  --ai-accent: #0f766e;
+  color: var(--text);
+}
+
+.reference-skill-detail .skills-actions button,
+.reference-skill-detail .skill-proposal button:not(.button--quiet) {
+  color: #fff;
+}
+
+.reference-skill-detail .skill-proposal button {
+  padding: 0.55rem 0.8rem;
+  background: var(--accent);
+  border: 0;
+  border-radius: 7px;
+  cursor: pointer;
+  font: inherit;
+  font-weight: 650;
+}
+
+.reference-skill-detail .skill-proposal button + button {
+  margin-left: 0.5rem;
 }
 
 .reference-skill-detail .skills-header,

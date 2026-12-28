@@ -157,14 +157,18 @@ export const EngineeringEventSchema = z
   .strict();
 export type EngineeringEvent = z.infer<typeof EngineeringEventSchema>;
 
+// Brackets, parentheses, plus and spaces are valid in real source trees, for example
+// Next.js routes such as app/(shop)/[slug]/page.tsx.
+const ProposedPathSchema = z
+  .string()
+  .trim()
+  .min(1)
+  .max(500)
+  .regex(/^(?![\\/])(?!.*(?:^|[\\/])\.\.(?:[\\/]|$))[A-Za-z0-9._@+()[\] /\\-]+$/u);
+
 export const ProposedFileSchema = z
   .object({
-    path: z
-      .string()
-      .trim()
-      .min(1)
-      .max(500)
-      .regex(/^(?![\\/])(?!.*(?:^|[\\/])\.\.(?:[\\/]|$))[A-Za-z0-9._@/\\-]+$/u),
+    path: ProposedPathSchema,
     content: z.string().max(1_000_000),
   })
   .strict();
@@ -201,6 +205,7 @@ export const AgentPatchProposalSchema = z
     safeActivityDetail: z.string().trim().min(1).max(280),
     summary: z.string().trim().min(1).max(2_000),
     files: z.array(ProposedFileSchema).min(1).max(100),
+    deletedPaths: z.array(ProposedPathSchema).max(100).optional(),
     verification: AgentReviewVerificationSchema.optional(),
   })
   .strict();

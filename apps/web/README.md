@@ -121,7 +121,14 @@ cannot submit a tenant ID or role.
 
 Browser data requests stay on the Next.js origin. State-changing proxy routes
 also require the configured origin and a CSRF token derived from the verified
-access token.
+session. The token stays valid when Supabase refreshes the access token.
+
+`middleware.ts` sends a Content Security Policy that allows only scripts with the
+nonce of the current request. Every page is therefore rendered per request. Do
+not add inline styles or `style` attributes to server-rendered markup.
+
+`pnpm dev` listens on `localhost` only, because the development administrator
+signs in with a public password.
 
 The hosted dashboard never receives full prompts, outputs, transcripts, tool
 payloads, or deterministic evaluator output. The worker keeps those values in

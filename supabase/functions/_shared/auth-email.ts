@@ -43,6 +43,9 @@ type TemplateVariables = Readonly<Record<string, string>>;
 
 export type PlannedAuthEmail = Readonly<{
   idempotencyKey: string;
+  // Supabase cancels the sign-up or reset when the hook fails, so only an email
+  // that the user needs to continue may fail it.
+  required: boolean;
   request: Readonly<{
     from: string;
     subject: string;
@@ -157,6 +160,7 @@ export function planAuthEmails(
         configuration,
         email: hook.email,
         idempotencyKey: `sisyphus/recovery/${hook.tokenHash}`,
+        required: true,
         subject: "Reset your Sisyphus password",
         tag: "auth_recovery",
         template: AUTH_EMAIL_TEMPLATE_ALIASES.passwordReset,
@@ -177,6 +181,7 @@ export function planAuthEmails(
       configuration,
       email: hook.email,
       idempotencyKey: `sisyphus/signup/${hook.tokenHash}`,
+      required: true,
       subject: "Verify your Sisyphus email",
       tag: "auth_verification",
       template: AUTH_EMAIL_TEMPLATE_ALIASES.verification,
@@ -190,6 +195,7 @@ export function planAuthEmails(
       configuration,
       email: hook.email,
       idempotencyKey: `sisyphus/welcome/${hook.userId}`,
+      required: false,
       subject: "Welcome to Sisyphus",
       tag: "auth_welcome",
       template: AUTH_EMAIL_TEMPLATE_ALIASES.welcome,
@@ -203,11 +209,49 @@ export function planAuthEmails(
   ];
 }
 
+export async function deliverAuthEmails(
+  input: Readonly<{
+    emails: ReadonlyArray<PlannedAuthEmail>;
+    reportOptionalFailure: (error: unknown) => void;
+    send: (email: PlannedAuthEmail) => Promise<void>;
+  }>,
+): Promise<void> {
+  await Promise.all(
+    input.emails.map((email) =>
+      email.required
+        ? input.send(email)
+        : input.send(email).catch(input.reportOptionalFailure)
+    ),
+  );
+}
+
+export async function readBoundedText(
+  request: Request,
+  maximumBytes: number,
+): Promise<string | undefined> {
+  if (request.body === null) return "";
+  const reader = request.body.getReader();
+  const decoder = new TextDecoder();
+  let bytes = 0;
+  let text = "";
+  while (true) {
+    const { done, value } = await reader.read();
+    if (done) return text + decoder.decode();
+    bytes += value.byteLength;
+    if (bytes > maximumBytes) {
+      await reader.cancel();
+      return undefined;
+    }
+    text += decoder.decode(value, { stream: true });
+  }
+}
+
 function plannedEmail(
   input: Readonly<{
     configuration: AuthEmailConfiguration;
     email: string;
     idempotencyKey: string;
+    required: boolean;
     subject: string;
     tag: string;
     template: TemplateAlias;
@@ -216,6 +260,7 @@ function plannedEmail(
 ): PlannedAuthEmail {
   return {
     idempotencyKey: input.idempotencyKey,
+    required: input.required,
     request: {
       from: input.configuration.sender,
       subject: input.subject,
@@ -232,23 +277,53 @@ function plannedEmail(
   };
 }
 
+const FALLBACK_NAME = "Developer";
+const MAX_NAME_CHARACTERS = 80;
+
+// Anyone can sign up with someone else's address and any name, so the name must
+// not carry a message with a link into an email that Sisyphus sends.
 function readDisplayName(input: unknown): string {
-  if (!isRecord(input)) return "Developer";
+  if (!isRecord(input)) return FALLBACK_NAME;
   const candidate = typeof input.name === "string"
     ? input.name
     : typeof input.full_name === "string"
     ? input.full_name
     : undefined;
-  if (candidate === undefined) return "Developer";
-  const normalized = candidate.trim().replace(/\s+/gu, " ");
-  if (
-    normalized.length === 0 ||
-    normalized.length > 80 ||
-    /[\u0000-\u001f\u007f]/u.test(normalized)
-  ) {
-    return "Developer";
-  }
-  return normalized;
+  if (candidate === undefined) return FALLBACK_NAME;
+  const words = candidate
+    .slice(0, 1_000)
+    .normalize("NFKC")
+    // Browsers treat the ideographic full stop as a dot in a domain.
+    .replaceAll("\u3002", ".")
+    .replace(/\s+/gu, " ")
+    // Control characters, line separators, and invisible characters that reorder
+    // text or hide a link. Joiners stay, because some scripts need them.
+    .replace(/[\p{Cc}\p{Zl}\p{Zp}\p{Cs}\u00ad\u200b\u200e\u200f\u202a-\u202e\u2060-\u2069\ufeff]/gu, "")
+    .split(" ")
+    .filter((word) => word.length > 0 && !looksLikeLink(word))
+    // "Dr.Smith" stays readable and cannot turn into a link.
+    .map((word) => word.replace(/\.(?=\p{L}{2})/gu, ". "));
+  const name = [...words.join(" ")].slice(0, MAX_NAME_CHARACTERS).join("").trim();
+  return /[\p{L}\p{N}]/u.test(name) ? escapeHtml(name) : FALLBACK_NAME;
+}
+
+function looksLikeLink(word: string): boolean {
+  return (
+    /[a-z][a-z0-9+.-]*:\S|\/\/|@|^\W*www\./iu.test(word) ||
+    // A domain such as example.com.
+    /[\p{L}\p{N}-]\.(?:\p{Ll}{2,}|\p{Lu}{2,}|xn--)/u.test(word) ||
+    /\d+\.\d+\.\d+\.\d+/u.test(word)
+  );
+}
+
+// The published templates insert variables without escaping them.
+function escapeHtml(input: string): string {
+  return input
+    .replaceAll("&", "&amp;")
+    .replaceAll("<", "&lt;")
+    .replaceAll(">", "&gt;")
+    .replaceAll('"', "&quot;")
+    .replaceAll("'", "&#39;");
 }
 
 function parseSender(input: string): string {

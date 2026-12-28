@@ -1,7 +1,11 @@
 import { EngineeringTaskSubmissionSchema, CreateEngineeringTaskResponseSchema } from "@sisyphus/ui/contracts";
 import type { NextRequest } from "next/server";
 import { requestControlPlane } from "../../../../lib/control-plane";
-import { readBoundedRequestBody, requestMediaType } from "../../../../lib/request-body";
+import {
+  maximumJsonBytes,
+  readBoundedRequestBody,
+  requestMediaType,
+} from "../../../../lib/request-body";
 import { authenticatedMutation } from "../../../../lib/hosted-session";
 import { apiFailure, controlPlaneResponse } from "../../../../lib/route-response";
 
@@ -40,7 +44,7 @@ export async function POST(request: NextRequest) {
   }
   const encodedBody = await readBoundedRequestBody({
     request,
-    maximumBytes: 8_192,
+    maximumBytes: maximumJsonBytes(4_000),
   });
   let rawBody: unknown;
   try {

@@ -7,14 +7,15 @@
   "type": "module",
   "main": "dist-electron/main.js",
   "scripts": {
-    "build": "vite build && tsc -p tsconfig.main.json && node scripts/stage-worker.mjs",
-    "build:release": "pnpm run build:worker && pnpm run build",
-    "build:worker": "pnpm --filter @sisyphus/worker... build",
-    "build:main": "tsc -p tsconfig.main.json",
+    "build": "vite build && pnpm run build:main && node scripts/stage-worker.mjs && node scripts/stage-orchestrator.mjs",
+    "build:release": "pnpm run build:commands && pnpm run build",
+    "build:commands": "pnpm --filter @sisyphus/worker... --filter @sisyphus/orchestrator... build",
+    "build:main": "tsc -p tsconfig.main.json && node scripts/bundle-preload.mjs",
     "build:renderer": "vite build",
     "dev": "vite --host 127.0.0.1",
-    "start": "electron .",
-    "package": "pnpm run build:release && electron-builder",
+    "start": "node node_modules/electron/install.js && electron .",
+    "package:mac": "pnpm run build:release && electron-builder --mac",
+    "package:win": "pnpm run build:release && electron-builder --win --x64",
     "package:dir": "pnpm run build:release && electron-builder --dir",
     "smoke:packaged-worker": "node scripts/smoke-packaged-worker.mjs",
     "test": "vitest run --config vitest.config.ts",
@@ -28,6 +29,7 @@
     "zod": "^4.1.5"
   },
   "devDependencies": {
+    "@sisyphus/orchestrator": "workspace:*",
     "@sisyphus/worker": "workspace:*",
     "@types/node": "^24.3.0",
     "@types/react": "^19.1.12",
@@ -43,6 +45,10 @@
   "build": {
     "appId": "dev.sisyphus.supervisor",
     "productName": "Sisyphus",
+    "directories": {
+      "output": "release"
+    },
+    "artifactName": "Sisyphus-${version}-${os}-${arch}.${ext}",
     "files": [
       "dist/**",
       "dist-electron/**",
@@ -52,10 +58,28 @@
       {
         "from": "dist-worker",
         "to": "worker"
+      },
+      {
+        "from": "dist-orchestrator",
+        "to": "orchestrator"
       }
     ],
-    "asarUnpack": [
-      "node_modules/@sisyphus/worker/**"
-    ]
+    "mac": {
+      "category": "public.app-category.developer-tools",
+      "target": "dmg",
+      "identity": "-",
+      "hardenedRuntime": false
+    },
+    "win": {
+      "target": "nsis"
+    },
+    "nsis": {
+      "oneClick": false,
+      "perMachine": false,
+      "allowToChangeInstallationDirectory": true
+    },
+    "toolsets": {
+      "nsis": "1.2.1"
+    }
   }
 }

@@ -1,6 +1,6 @@
 import { once } from "node:events";
+import { realpathSync } from "node:fs";
 import { fileURLToPath } from "node:url";
-import { resolve } from "node:path";
 
 import { createWorkerApplication } from "./application.js";
 import { loadWorkerConfiguration } from "./config.js";
@@ -38,8 +38,12 @@ export async function main(
   });
   const preparation = await application.prepare();
   if (preparation.kind === "restored") {
+    const bundle =
+      preparation.expiredAt === undefined
+        ? "the verified stored bundle"
+        : `only the restrictions of the stored bundle, which expired at ${preparation.expiredAt}`;
     console.error(
-      `Sisyphus policy refresh deferred; using the verified stored bundle: ${preparation.reason}`,
+      `Sisyphus policy refresh deferred; using ${bundle}: ${preparation.reason}`,
     );
   }
   application.server.listen(configuration.port, configuration.host);
@@ -64,11 +68,27 @@ export async function main(
   const interval = setInterval(() => void synchronize(), 2_000);
   interval.unref();
 
+  const applyRetention = async (): Promise<void> => {
+    try {
+      const { bytesOverLimit } = await application.applyRetention();
+      if (bytesOverLimit === 0) return;
+      console.error(
+        `Sisyphus evidence exceeds its size limit by ${bytesOverLimit} bytes; the rest waits for an upload or belongs to a quarantined skill.`,
+      );
+    } catch (error: unknown) {
+      console.error(`Sisyphus retention deferred: ${errorSummary(error)}`);
+    }
+  };
+  void applyRetention();
+  const retentionInterval = setInterval(() => void applyRetention(), 60 * 60 * 1_000);
+  retentionInterval.unref();
+
   let closing = false;
   const shutdown = async (): Promise<void> => {
     if (closing) return;
     closing = true;
     clearInterval(interval);
+    clearInterval(retentionInterval);
     try {
       await application.close();
     } catch (error: unknown) {
@@ -76,12 +96,14 @@ export async function main(
       console.error(`Sisyphus shutdown error: ${errorSummary(error)}`);
     }
   };
-  process.once("SIGINT", () => void shutdown());
-  process.once("SIGTERM", () => void shutdown());
+  // One Ctrl+C can arrive twice, from the terminal and from pnpm. The second must not cut the shutdown short.
+  process.on("SIGINT", () => void shutdown());
+  process.on("SIGTERM", () => void shutdown());
 }
 
 const invokedPath = process.argv[1];
-if (invokedPath !== undefined && resolve(invokedPath) === resolve(fileURLToPath(import.meta.url))) {
+// Node resolves links for a module's own URL but not for the path it was started with.
+if (invokedPath !== undefined && realpathSync(invokedPath) === realpathSync(fileURLToPath(import.meta.url))) {
   await main();
 }
 

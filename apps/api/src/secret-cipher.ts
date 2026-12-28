@@ -58,6 +58,8 @@ export class AesGcmSecretCipher implements SecretCipher {
       "aes-256-gcm",
       this.#key,
       Buffer.from(parsed.iv, "base64"),
+      // Older Node.js releases accept a truncated tag unless the length is fixed.
+      { authTagLength: 16 },
     );
     decipher.setAAD(Buffer.from(context, "utf8"));
     decipher.setAuthTag(Buffer.from(parsed.tag, "base64"));

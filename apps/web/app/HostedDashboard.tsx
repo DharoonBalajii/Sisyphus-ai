@@ -4,7 +4,11 @@ import { DashboardApp } from "@sisyphus/ui/dashboard";
 import { createSessionDataClient } from "@sisyphus/ui/session-client";
 import { useRouter } from "next/navigation";
 import { useMemo } from "react";
-import { createSupabaseBrowserClient } from "../lib/supabase/browser";
+import { closeLocalAdminSession } from "../lib/auth-actions";
+import {
+  createSupabaseBrowserClient,
+  type SupabaseBrowserSettings,
+} from "../lib/supabase/browser";
 
 type HostedDashboardAccess = {
   readonly kind: "authenticated";
@@ -13,20 +17,35 @@ type HostedDashboardAccess = {
   readonly sessionKind: "development-admin" | "supabase";
 };
 
-export function HostedDashboard({ access }: { access: HostedDashboardAccess }) {
+export function HostedDashboard({
+  access,
+  supabaseSettings,
+}: {
+  access: HostedDashboardAccess;
+  supabaseSettings: SupabaseBrowserSettings;
+}) {
   const router = useRouter();
   const client = useMemo(
-    () => createSessionDataClient({ csrfToken: access.csrfToken }),
-    [access.csrfToken],
+    () =>
+      createSessionDataClient({
+        csrfToken: access.csrfToken,
+        // The server decides what to show next, so an ended session returns to
+        // the sign-in panel instead of polling as if the feed were reconnecting.
+        onSessionEnded: () => router.refresh(),
+      }),
+    [access.csrfToken, router],
   );
-  const supabase = useMemo(() => createSupabaseBrowserClient(), []);
+  const { projectUrl, publishableKey } = supabaseSettings;
+  const supabase = useMemo(
+    () => createSupabaseBrowserClient({ projectUrl, publishableKey }),
+    [projectUrl, publishableKey],
+  );
 
   async function signOut() {
     if (access.sessionKind === "development-admin") {
-      await fetch("/api/auth/development-session", {
-        method: "DELETE",
-        credentials: "same-origin",
-        headers: { "X-Sisyphus-CSRF": access.csrfToken },
+      await closeLocalAdminSession({
+        csrfToken: access.csrfToken,
+        fetcher: (request, init) => fetch(request, init),
       });
     } else {
       await supabase.auth.signOut({ scope: "local" });
@@ -41,7 +60,7 @@ export function HostedDashboard({ access }: { access: HostedDashboardAccess }) {
         accountLabel={access.accountLabel}
         client={client}
         hostContext={{ kind: "web" }}
-        onSignOut={() => void signOut()}
+        onSignOut={signOut}
       />
     </div>
   );

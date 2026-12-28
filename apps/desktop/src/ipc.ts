@@ -1,3 +1,4 @@
+import { SkillRegistrySyncResponseSchema } from "@sisyphus/ui/contracts";
 import { z } from "zod";
 
 export const desktopChannels = {
@@ -18,7 +19,13 @@ export const desktopChannels = {
   skillRegistrySyncPreview: "sisyphus:skill-registry-sync-preview",
   skillRegistryCustom: "sisyphus:skill-registry-custom",
   skillRegistryProposal: "sisyphus:skill-registry-proposal",
+  skillRegistryActivate: "sisyphus:skill-registry-activate",
   restoreSkill: "sisyphus:restore-skill",
+  localRunView: "sisyphus:local-run-view",
+  localRunAgents: "sisyphus:local-run-agents",
+  localRunChooseProject: "sisyphus:local-run-choose-project",
+  localRunStart: "sisyphus:local-run-start",
+  localRunStop: "sisyphus:local-run-stop",
 } satisfies Record<string, string>;
 
 export const DesktopLoginCredentialsSchema = z
@@ -32,6 +39,15 @@ export const DesktopAuthenticationStateSchema = z.enum([
   "authenticated",
   "login-required",
 ]);
+
+/** Electron keeps only the message of an error, so the renderer gets this case as a value. */
+export const SkillSyncOutcomeSchema = z.discriminatedUnion("kind", [
+  z
+    .object({ kind: z.literal("synchronized"), result: SkillRegistrySyncResponseSchema })
+    .strict(),
+  z.object({ kind: z.literal("source-moved"), message: z.string().min(1) }).strict(),
+]);
+export type SkillSyncOutcome = z.infer<typeof SkillSyncOutcomeSchema>;
 
 export const LocalEvidenceResponseSchema = z
   .object({

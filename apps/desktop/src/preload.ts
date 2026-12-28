@@ -9,16 +9,18 @@ import {
   DashboardSnapshotSchema,
   EngineeringTaskSubmissionSchema,
   HostContextSchema,
+  LocalAgentSchema,
   RestoreSkillRequestSchema,
   RestoreSkillResponseSchema,
   SkillRegistryDetailResponseSchema,
   SkillRegistryListResponseSchema,
   SkillRegistrySyncPreviewSchema,
-  SkillRegistrySyncResponseSchema,
+  SkillRegistrySyncRequestSchema,
   ResolveSkillImprovementProposalSchema,
   type DashboardQuery,
   type DashboardSnapshot,
   type EngineeringTaskSubmission,
+  type LocalAgent,
   type RestoreSkillRequest,
   type RestoreSkillResponse,
 } from "@sisyphus/ui/contracts";
@@ -27,9 +29,12 @@ import {
   DesktopAuthenticationStateSchema,
   DesktopLoginCredentialsSchema,
   LocalEvidenceResponseSchema,
+  SkillSyncOutcomeSchema,
   desktopChannels,
   type LocalEvidenceResponse,
+  type SkillSyncOutcome,
 } from "./ipc.js";
+import { LocalRunInputSchema, LocalRunViewSchema, type LocalRunInput, type LocalRunView } from "./local-run-view.js";
 
 export interface SisyphusDesktopApi {
   authenticate(input: {
@@ -50,7 +55,8 @@ export interface SisyphusDesktopApi {
   setEngineeringExecutionBackend(input: unknown): Promise<ReturnType<typeof EngineeringExecutionControlResponseSchema.parse>>;
   listSkillRegistry(): Promise<ReturnType<typeof SkillRegistryListResponseSchema.parse>>;
   getSkillRegistryDetail(skillId: string): Promise<ReturnType<typeof SkillRegistryDetailResponseSchema.parse>>;
-  syncSkillRegistry(): Promise<ReturnType<typeof SkillRegistrySyncResponseSchema.parse>>;
+  syncSkillRegistry(input: unknown): Promise<SkillSyncOutcome>;
+  activateCustomSkill(skillId: string): Promise<ReturnType<typeof SkillRegistryDetailResponseSchema.parse>>;
   previewSkillRegistrySync(): Promise<ReturnType<typeof SkillRegistrySyncPreviewSchema.parse>>;
   createCustomSkill(input: unknown): Promise<ReturnType<typeof SkillRegistryDetailResponseSchema.parse>>;
   resolveSkillImprovementProposal(skillId: string, proposalId: string, input: unknown): Promise<ReturnType<typeof SkillRegistryDetailResponseSchema.parse>>;
@@ -58,6 +64,12 @@ export interface SisyphusDesktopApi {
     skillVersionId: string,
     input: RestoreSkillRequest,
   ): Promise<RestoreSkillResponse>;
+  getLocalRunView(): Promise<LocalRunView>;
+  listLocalAgents(): Promise<readonly LocalAgent[]>;
+  /** Opens the folder dialog. */
+  chooseLocalProject(): Promise<LocalRunView>;
+  startLocalRun(input: LocalRunInput): Promise<LocalRunView>;
+  stopLocalRun(): Promise<LocalRunView>;
 }
 
 const desktopApi: SisyphusDesktopApi = {
@@ -130,9 +142,16 @@ const desktopApi: SisyphusDesktopApi = {
     const response: unknown = await ipcRenderer.invoke(desktopChannels.skillRegistryDetail, z.string().regex(/^[a-z0-9-]+$/u).parse(skillId));
     return SkillRegistryDetailResponseSchema.parse(response);
   },
-  async syncSkillRegistry() {
-    const response: unknown = await ipcRenderer.invoke(desktopChannels.skillRegistrySync);
-    return SkillRegistrySyncResponseSchema.parse(response);
+  async syncSkillRegistry(input) {
+    const response: unknown = await ipcRenderer.invoke(
+      desktopChannels.skillRegistrySync,
+      SkillRegistrySyncRequestSchema.parse(input),
+    );
+    return SkillSyncOutcomeSchema.parse(response);
+  },
+  async activateCustomSkill(skillId) {
+    const response: unknown = await ipcRenderer.invoke(desktopChannels.skillRegistryActivate, z.string().regex(/^[a-z0-9-]+$/u).parse(skillId));
+    return SkillRegistryDetailResponseSchema.parse(response);
   },
   async previewSkillRegistrySync() {
     const response: unknown = await ipcRenderer.invoke(desktopChannels.skillRegistrySyncPreview);
@@ -158,6 +177,23 @@ const desktopApi: SisyphusDesktopApi = {
       RestoreSkillRequestSchema.parse(input),
     );
     return RestoreSkillResponseSchema.parse(response);
+  },
+  async getLocalRunView() {
+    return LocalRunViewSchema.parse(await ipcRenderer.invoke(desktopChannels.localRunView));
+  },
+  async listLocalAgents() {
+    return z.array(LocalAgentSchema).parse(await ipcRenderer.invoke(desktopChannels.localRunAgents));
+  },
+  async chooseLocalProject() {
+    return LocalRunViewSchema.parse(await ipcRenderer.invoke(desktopChannels.localRunChooseProject));
+  },
+  async startLocalRun(input) {
+    return LocalRunViewSchema.parse(
+      await ipcRenderer.invoke(desktopChannels.localRunStart, LocalRunInputSchema.parse(input)),
+    );
+  },
+  async stopLocalRun() {
+    return LocalRunViewSchema.parse(await ipcRenderer.invoke(desktopChannels.localRunStop));
   },
 };
 

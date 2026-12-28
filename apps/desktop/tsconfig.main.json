@@ -11,6 +11,8 @@
     "src/ipc.ts",
     "src/device-secrets.ts",
     "src/desktop-boundaries.ts",
-    "src/managed-worker-provisioning.ts"
+    "src/managed-worker-provisioning.ts",
+    "src/control-plane-request.ts",
+    "src/worker-restart.ts"
   ]
 }

@@ -8,11 +8,13 @@ import {
   RuntimeIdentitySchema,
   RuntimeInstallationIdentitySchema,
   SkillActivationEvidenceSchema,
+  createEventId,
   createTimestamp,
   parseHookObservation,
   type EvaluationConstraint,
   type HookObservation,
   type RuntimeCapabilitySnapshot,
+  type RuntimeEventId,
   type RuntimeIdentity,
   type StopObservation,
   type SupervisionDecision,
@@ -36,7 +38,7 @@ import {
   type LocalJournal,
   type RecordedDecision,
 } from "./journal.js";
-import { redactEvidence } from "./redaction.js";
+import { redactEvidenceOrWithhold } from "./redaction.js";
 import type { RuntimeInstallationRegistry } from "./runtime-installation-registry.js";
 
 const ACTIVATION_LEASE_LIFETIME_MILLISECONDS = 5 * 60 * 1_000;
@@ -113,6 +115,31 @@ function isStop(event: HookObservation): event is StopObservation {
   return event.kind === "root-stop" || event.kind === "subagent-stop";
 }
 
+const StopRetrySchema = z
+  .object({ kind: z.literal("stop-decision"), action: z.literal("retry") })
+  .passthrough();
+
+const DecisionRecordSchema = z.record(z.string(), z.unknown());
+
+const OCCURRENCE_SUFFIX = /#occurrence-(\d+)$/u;
+
+function nextOccurrenceId(eventId: RuntimeEventId): RuntimeEventId {
+  const ordinal = Number(OCCURRENCE_SUFFIX.exec(eventId)?.[1] ?? "1");
+  return createEventId(
+    `${eventId.replace(OCCURRENCE_SUFFIX, "")}#occurrence-${ordinal + 1}`,
+  );
+}
+
+// Runtimes give a stop hook no ID of its own, so an agent that answers a retry with the same
+// text produces the same event ID. A hook that started after the retry was committed is that
+// next completion; one that started before is a concurrent duplicate and gets the same reply.
+function isStopAfterRetry(replay: RecordedDecision, event: HookObservation): boolean {
+  return (
+    StopRetrySchema.safeParse(replay.decision).success &&
+    Date.parse(event.occurredAt) > Date.parse(replay.committedAt)
+  );
+}
+
 function envelopeDigest(
   envelope: WorkerSupervisionEnvelope,
   event: HookObservation,
@@ -170,6 +197,7 @@ export class WorkerSupervisor {
   readonly #activationLeaseLifetimeMilliseconds: number;
   readonly #maximumCloudExcerptCharacters: number;
   readonly #evaluatorVersion: string;
+  readonly #inFlight = new Map<RuntimeEventId, Promise<RecordedDecision>>();
 
   constructor(input: WorkerSupervisorInput) {
     this.#journal = input.journal;
@@ -216,7 +244,14 @@ export class WorkerSupervisor {
     }
     const parsedEvent = parseHookObservation(envelope.event);
     this.#assertConsistent(envelope, parsedEvent);
-    this.#assertRegistered(parsedEvent, claimedCapabilities);
+    await this.#assertRegistered(parsedEvent, claimedCapabilities);
+    return this.#responseFor(await this.#decide(envelope, parsedEvent), parsedEvent.eventId);
+  }
+
+  async #decide(
+    envelope: WorkerSupervisionEnvelope,
+    parsedEvent: HookObservation,
+  ): Promise<RecordedDecision> {
     const digest = envelopeDigest(envelope, parsedEvent);
     const receiptCandidate = this.#now();
     if (Number.isNaN(receiptCandidate.getTime())) {
@@ -243,12 +278,31 @@ export class WorkerSupervisor {
     const replay = this.#journal.decisionFor(parsedEvent.eventId);
     if (replay !== undefined) {
       this.#assertReplayMatches(replay, digest);
-      return this.#responseFor(replay);
+      if (!isStopAfterRetry(replay, parsedEvent)) return replay;
+      const eventId = nextOccurrenceId(parsedEvent.eventId);
+      return this.#decide({ ...envelope, eventId }, { ...parsedEvent, eventId });
     }
 
+    // Two installed hooks can report one event at the same time; evaluate it once.
+    const active = this.#inFlight.get(parsedEvent.eventId);
+    if (active !== undefined) return active;
+    const evaluation = this.#evaluate({ envelope, receivedEvent, digest, receivedAt }).finally(
+      () => this.#inFlight.delete(parsedEvent.eventId),
+    );
+    this.#inFlight.set(parsedEvent.eventId, evaluation);
+    return evaluation;
+  }
+
+  async #evaluate(input: {
+    readonly envelope: WorkerSupervisionEnvelope;
+    readonly receivedEvent: HookObservation;
+    readonly digest: string;
+    readonly receivedAt: string;
+  }): Promise<RecordedDecision> {
+    const { envelope, receivedEvent, digest, receivedAt } = input;
     const event = this.#authoritativeAttribution(receivedEvent);
     const serializedEventEvidence = serializeEvidence(envelope, event, []);
-    const redacted = redactEvidence({
+    const redactedExcerpt = redactEvidenceOrWithhold({
       source: serializedEventEvidence,
       maximumCharacters: this.#maximumCloudExcerptCharacters,
     });
@@ -269,7 +323,7 @@ export class WorkerSupervisor {
     const latencyMs = Math.max(0, Math.round(performance.now() - evaluationStartedAt));
     const evidence = await this.#evidenceVault.store({
       evidence: serializeEvidence(envelope, event, evaluated.evidence),
-      redactedExcerpt: redacted.text,
+      redactedExcerpt,
     });
     const activationLease = this.#issueActivationLease(event, decision);
     const localDispositionRevision =
@@ -312,7 +366,7 @@ export class WorkerSupervisor {
       }
       throw error;
     }
-    return this.#responseFor(recorded);
+    return recorded;
   }
 
   #authoritativeAttribution(event: HookObservation): HookObservation {
@@ -369,9 +423,16 @@ export class WorkerSupervisor {
     });
   }
 
-  #responseFor(recorded: RecordedDecision): WorkerSupervisionResponse {
+  #responseFor(
+    recorded: RecordedDecision,
+    submittedEventId: RuntimeEventId,
+  ): WorkerSupervisionResponse {
     return {
-      decision: recorded.decision,
+      // The hook only accepts a decision for the event ID it sent.
+      decision:
+        recorded.eventId === submittedEventId
+          ? recorded.decision
+          : { ...DecisionRecordSchema.parse(recorded.decision), eventId: submittedEventId },
       ...(recorded.activationLease === undefined
         ? {}
         : { activationLease: this.#leaseAuthority.leaseFor(recorded.activationLease) }),
@@ -386,16 +447,21 @@ export class WorkerSupervisor {
     }
   }
 
-  #assertRegistered(
+  async #assertRegistered(
     event: HookObservation,
     claimedCapabilities: RuntimeCapabilitySnapshot,
-  ): void {
-    const authoritative = this.#runtimeInstallations.capabilitiesFor({
+  ): Promise<void> {
+    const lookup = {
       runtime: event.capabilities.runtime,
       runtimeVersion: event.capabilities.runtimeVersion,
       adapterVersion: event.adapterVersion,
       installationIdentity: event.runtimeInstallation,
-    });
+    };
+    let authoritative = this.#runtimeInstallations.capabilitiesFor(lookup);
+    if (authoritative === undefined) {
+      await this.#runtimeInstallations.refresh?.();
+      authoritative = this.#runtimeInstallations.capabilitiesFor(lookup);
+    }
     if (authoritative === undefined) {
       throw new WorkerRequestError("No registered runtime installation matches this event.");
     }

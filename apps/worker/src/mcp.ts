@@ -172,11 +172,13 @@ async function handleMcpRequest(
 
 export function createMcpRequestHandler(input: McpRequestHandlerInput): RequestListener {
   return (request, response) => {
-    const url = new URL(request.url ?? "/", "http://worker.local");
-    if (url.pathname !== "/mcp") {
+    // The query never matters here, and a target such as "//" is not a valid URL.
+    if (request.url?.split("?", 1)[0] !== "/mcp") {
       response.writeHead(404).end();
       return;
     }
-    void handleMcpRequest(input, request, response);
+    handleMcpRequest(input, request, response).catch(() => {
+      writeJsonRpcError(response, 500);
+    });
   };
 }

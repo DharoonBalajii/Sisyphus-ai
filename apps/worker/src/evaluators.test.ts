@@ -1,4 +1,7 @@
-import { describe, expect, it } from "vitest";
+import { EventEmitter } from "node:events";
+
+import { createInMemoryKernel } from "@sisyphus/kernel";
+import { describe, expect, it, vi } from "vitest";
 
 import {
   RootStopObservationSchema,
@@ -144,6 +147,134 @@ describe("CommandEvaluator", () => {
     } finally {
       if (previous === undefined) delete process.env.SISYPHUS_HOOK_TOKEN;
       else process.env.SISYPHUS_HOOK_TOKEN = previous;
+    }
+  });
+});
+
+describe.skipIf(process.platform === "win32")("CommandEvaluator termination", () => {
+  it.each([
+    ["ignores SIGTERM", ["-e", "process.on('SIGTERM', () => {}); setInterval(() => {}, 1000)"]],
+    [
+      "leaves a child holding its output",
+      [
+        "-e",
+        "require('node:child_process').spawn('sleep', ['20'], { stdio: 'inherit', detached: true }); setInterval(() => {}, 1000)",
+      ],
+    ],
+  ])("returns soon after the timeout when the command %s", async (_label, arguments_) => {
+    const evidenceCollector = new EvaluationEvidenceCollector();
+    const evaluator = new CommandEvaluator({
+      configuration: {
+        id: "stuck",
+        executable: process.execPath,
+        arguments: arguments_,
+        workingDirectory: process.cwd(),
+        timeoutMilliseconds: 300,
+      },
+      evidenceCollector,
+    });
+    const startedAt = performance.now();
+
+    const evaluated = await evidenceCollector.collect(() => evaluator.evaluate(evaluationInput));
+
+    expect(performance.now() - startedAt).toBeLessThan(3_000);
+    expect(JSON.stringify(evaluated.result)).toContain("timed out after 300 ms");
+  });
+
+  it("stops the command when the evaluation is aborted", async () => {
+    const evidenceCollector = new EvaluationEvidenceCollector();
+    const evaluator = new CommandEvaluator({
+      configuration: {
+        id: "slow",
+        executable: process.execPath,
+        arguments: ["-e", "setInterval(() => {}, 1000)"],
+        workingDirectory: process.cwd(),
+        timeoutMilliseconds: 60_000,
+      },
+      evidenceCollector,
+    });
+
+    const evaluated = await evidenceCollector.collect(() =>
+      evaluator.evaluate({ ...evaluationInput, signal: AbortSignal.timeout(100) }),
+    );
+
+    expect(evaluated.result).toMatchObject({ kind: "fail" });
+  });
+
+  it.each([
+    ["executable does not exist", "sisyphus-missing-tool", process.cwd(), []],
+    ["executable is a directory", process.cwd(), process.cwd(), []],
+    ["working directory does not exist", process.execPath, "/sisyphus/missing", ["-e", "0"]],
+    ["arguments cannot be passed on", process.execPath, process.cwd(), ["-e", "0\u0000"]],
+  ])(
+    "reports a setup problem when the %s",
+    async (_label, executable, workingDirectory, commandArguments) => {
+      const evidenceCollector = new EvaluationEvidenceCollector();
+      const logged: unknown[] = [];
+      const evaluator = new CommandEvaluator({
+        configuration: {
+          id: "tests",
+          executable,
+          arguments: commandArguments,
+          workingDirectory,
+          timeoutMilliseconds: 2_000,
+        },
+        evidenceCollector,
+        onError: (error) => logged.push(error),
+      });
+
+      const evaluated = await evidenceCollector.collect(() =>
+        createInMemoryKernel({ deterministicEvaluators: [evaluator] }).supervise(
+          evaluationInput.observation,
+          evaluationInput.constraint,
+        ),
+      );
+
+      expect(evaluated.result).toMatchObject({
+        kind: "stop-decision",
+        action: "allow",
+        evaluation: {
+          kind: "inconclusive",
+          reason: expect.stringContaining('the "tests" check could not start'),
+        },
+        sanction: { kind: "not-applicable" },
+      });
+      expect(JSON.stringify(evaluated.result)).not.toContain(workingDirectory);
+      expect(String(logged)).toContain(`executable "${executable}"`);
+      expect(JSON.stringify(evaluated.evidence)).toContain("startError");
+    },
+  );
+
+  // Node returns a child without streams when the process has no free file descriptors.
+  it("survives a start failure that leaves the child without output streams", async () => {
+    vi.resetModules();
+    vi.doMock("node:child_process", () => ({
+      spawn: () => {
+        const child = new EventEmitter();
+        process.nextTick(() => child.emit("error", new Error("spawn EMFILE")));
+        return child;
+      },
+    }));
+    try {
+      const { CommandEvaluator: IsolatedEvaluator } = await import("./evaluators.js");
+      const evidenceCollector = new EvaluationEvidenceCollector();
+      const evaluator = new IsolatedEvaluator({
+        configuration: {
+          id: "tests",
+          executable: process.execPath,
+          arguments: [],
+          workingDirectory: process.cwd(),
+          timeoutMilliseconds: 2_000,
+        },
+        evidenceCollector,
+      });
+
+      await expect(
+        evidenceCollector.collect(() => evaluator.evaluate(evaluationInput)),
+      ).rejects.toThrow("could not start");
+    } finally {
+      vi.doUnmock("node:child_process");
+      vi.resetModules();
     }
   });
 });

@@ -78,10 +78,13 @@ export type RunCodexHookInput = {
   readonly adapter?: CodexRuntimeAdapter;
   readonly installationIdentity?: RuntimeInstallationIdentity;
   readonly runtimeVersionProbe?: (() => Promise<string>) | undefined;
+  /** When the hook started. The worker uses it to tell a new stop from a duplicate hook. */
+  readonly startedAt?: Date | undefined;
   readonly request?: typeof fetch;
 };
 
 export async function runCodexHook(input: RunCodexHookInput): Promise<CodexHookResponse> {
+  const startedAt = input.startedAt ?? new Date();
   const request = input.request ?? fetch;
   const workerToken = WorkerHookTokenSchema.parse(input.workerToken);
   const workerEndpoint = input.workerEndpoint ?? "http://127.0.0.1:7331";
@@ -90,6 +93,7 @@ export async function runCodexHook(input: RunCodexHookInput): Promise<CodexHookR
     input.adapter ??
     createCodexAdapter({
       runtimeVersion: await (input.runtimeVersionProbe ?? probeCodexRuntimeVersion)(),
+      now: () => startedAt,
       ...(input.installationIdentity === undefined
         ? {}
         : { installationIdentity: input.installationIdentity }),

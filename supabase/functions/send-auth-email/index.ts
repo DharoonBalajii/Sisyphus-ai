@@ -1,13 +1,18 @@
 import { Webhook } from "https://esm.sh/standardwebhooks@1.0.0";
 import {
+  deliverAuthEmails,
   parseAuthEmailConfiguration,
   parseAuthEmailHookPayload,
   planAuthEmails,
   type PlannedAuthEmail,
+  readBoundedText,
 } from "../_shared/auth-email.ts";
 
 const RESEND_EMAIL_ENDPOINT = "https://api.resend.com/emails";
 const MAX_HOOK_BODY_BYTES = 64 * 1_024;
+// Supabase Auth waits 5 seconds for this hook. Answering earlier reports the
+// provider failure instead of a hook timeout.
+const RESEND_TIMEOUT_MILLISECONDS = 4_000;
 
 Deno.serve(async (request: Request) => {
   if (request.method !== "POST") {
@@ -29,8 +34,8 @@ Deno.serve(async (request: Request) => {
     return errorResponse(500, "Auth email delivery is not configured.");
   }
 
-  const rawBody = await request.text();
-  if (new TextEncoder().encode(rawBody).byteLength > MAX_HOOK_BODY_BYTES) {
+  const rawBody = await readBoundedText(request, MAX_HOOK_BODY_BYTES);
+  if (rawBody === undefined) {
     return errorResponse(413, "Hook payload is too large.");
   }
 
@@ -54,9 +59,11 @@ Deno.serve(async (request: Request) => {
   }
 
   try {
-    await Promise.all(
-      emails.map((email) => sendAuthEmail(email, configuration.resendApiKey)),
-    );
+    await deliverAuthEmails({
+      emails,
+      reportOptionalFailure: (error) => logSafeFailure("welcome", error),
+      send: (email) => sendAuthEmail(email, configuration.resendApiKey),
+    });
   } catch (error) {
     logSafeFailure("provider", error);
     return errorResponse(502, "Auth email provider rejected the request.");
@@ -78,6 +85,7 @@ async function sendAuthEmail(
       "User-Agent": "sisyphus-auth-email-hook/0.1.0",
     },
     method: "POST",
+    signal: AbortSignal.timeout(RESEND_TIMEOUT_MILLISECONDS),
   });
   if (!response.ok) {
     throw new Error(`Resend returned HTTP ${response.status}.`);

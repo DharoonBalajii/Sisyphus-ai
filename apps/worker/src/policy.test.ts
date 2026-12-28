@@ -1,4 +1,4 @@
-import { generateKeyPairSync, sign } from "node:crypto";
+import { createHash, generateKeyPairSync, sign } from "node:crypto";
 import { mkdtemp } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -68,6 +68,9 @@ const observation = PromptObservationSchema.parse({
   prompt: "apply policy",
 });
 
+const withinLifetime = { now: () => new Date("2026-08-29T12:00:00.000Z") };
+const afterExpiry = { now: () => new Date("2026-08-30T10:00:00.000Z") };
+
 function payload(input: {
   revision?: number;
   tenantId?: string;
@@ -130,7 +133,7 @@ describe("signed policy bundles", () => {
       identity,
       now: new Date("2026-08-29T12:00:00.000Z"),
     });
-    const provider = new MutablePolicyProvider(defaultEvaluationConstraint());
+    const provider = new MutablePolicyProvider(defaultEvaluationConstraint(), withinLifetime);
     provider.replaceBundle(verified);
 
     await expect(provider.constraintFor(observation)).resolves.toMatchObject({
@@ -163,7 +166,7 @@ describe("signed policy bundles", () => {
         },
       ],
     });
-    const provider = new MutablePolicyProvider(defaultEvaluationConstraint());
+    const provider = new MutablePolicyProvider(defaultEvaluationConstraint(), withinLifetime);
     provider.replaceBundle(profilePayload);
     const cloudObservation = PromptObservationSchema.parse({
       ...observation,
@@ -219,7 +222,7 @@ describe("signed policy bundles", () => {
         },
       ],
     });
-    const provider = new MutablePolicyProvider(defaultEvaluationConstraint());
+    const provider = new MutablePolicyProvider(defaultEvaluationConstraint(), withinLifetime);
     provider.replaceBundle(bundle);
 
     const constraint = await provider.constraintFor(observation);
@@ -283,7 +286,7 @@ describe("signed policy bundles", () => {
       revision: 1,
     };
     const signed = signedBundle(payload({ revision: 2, transitions: [transition] }));
-    const provider = new MutablePolicyProvider(defaultEvaluationConstraint());
+    const provider = new MutablePolicyProvider(defaultEvaluationConstraint(), withinLifetime);
     let state: AppliedPolicyBundleState | undefined;
     const applied: SkillDispositionTransition[] = [];
     const synchronizer = new PolicyBundleSynchronizer({
@@ -332,7 +335,7 @@ describe("signed policy bundles", () => {
     const directory = await mkdtemp(join(tmpdir(), "sisyphus-policy-restart-"));
     const databasePath = join(directory, "worker.db");
     const firstJournal = new LocalJournal({ path: databasePath });
-    const firstProvider = new MutablePolicyProvider(defaultEvaluationConstraint());
+    const firstProvider = new MutablePolicyProvider(defaultEvaluationConstraint(), withinLifetime);
     const first = new PolicyBundleSynchronizer({
       endpoint: "http://127.0.0.1:7332",
       deviceToken: "device-token",
@@ -352,7 +355,7 @@ describe("signed policy bundles", () => {
     firstJournal.close();
 
     const restartedJournal = new LocalJournal({ path: databasePath });
-    const restartedProvider = new MutablePolicyProvider(defaultEvaluationConstraint());
+    const restartedProvider = new MutablePolicyProvider(defaultEvaluationConstraint(), withinLifetime);
     const restarted = new PolicyBundleSynchronizer({
       endpoint: "http://127.0.0.1:7332",
       deviceToken: "device-token",
@@ -382,7 +385,7 @@ describe("signed policy bundles", () => {
     const synchronizer = new PolicyBundleSynchronizer({
       endpoint: "http://127.0.0.1:7332",
       deviceToken: "device-token",
-      provider: new MutablePolicyProvider(defaultEvaluationConstraint()),
+      provider: new MutablePolicyProvider(defaultEvaluationConstraint(), withinLifetime),
       publicKeys: signed.publicKeys,
       identity,
       stateStore: {
@@ -403,5 +406,114 @@ describe("signed policy bundles", () => {
     });
 
     await expect(synchronizer.refresh()).rejects.toThrow("older");
+  });
+
+  describe("after the bundle expired", () => {
+    function relaxedPayload(): SignedPolicyBundlePayload {
+      const base = payload();
+      return SignedPolicyBundlePayloadSchema.parse({
+        ...base,
+        policies: base.policies.map((entry) => ({
+          ...entry,
+          passThreshold: 0.1,
+          retryLimit: 0,
+          constraint: {
+            ...entry.constraint,
+            passThreshold: 0.1,
+            retryLimit: 0,
+            toolPolicy: { kind: "allow" },
+            cloudEvidence: {
+              kind: "redacted-excerpts",
+              sources: ["prompt"],
+              maximumCharacters: 500,
+            },
+          },
+        })),
+      });
+    }
+
+    it("keeps its denials and says why they still apply", async () => {
+      const provider = new MutablePolicyProvider(defaultEvaluationConstraint(), afterExpiry);
+      provider.replaceBundle(payload({ revision: 4 }));
+
+      const { toolPolicy } = await provider.constraintFor(observation);
+      expect(toolPolicy).toEqual({
+        kind: "deny",
+        reason: expect.stringMatching(
+          /^blocked by signed team policy \(Signed policy revision 4 expired at 2026-08-30/u,
+        ),
+      });
+    });
+
+    it("drops what it allowed, relaxed or shared", async () => {
+      const local = {
+        ...defaultEvaluationConstraint(),
+        toolPolicy: { kind: "deny" as const, reason: "blocked by the local policy" },
+      };
+      const current = new MutablePolicyProvider(local, withinLifetime);
+      const expired = new MutablePolicyProvider(local, afterExpiry);
+      current.replaceBundle(relaxedPayload());
+      expired.replaceBundle(relaxedPayload());
+
+      await expect(current.constraintFor(observation)).resolves.toMatchObject({
+        passThreshold: 0.1,
+        retryLimit: 0,
+        toolPolicy: { kind: "allow" },
+        cloudEvidence: { kind: "redacted-excerpts" },
+      });
+      await expect(expired.constraintFor(observation)).resolves.toMatchObject({
+        passThreshold: 0.8,
+        retryLimit: 2,
+        toolPolicy: { kind: "deny", reason: "blocked by the local policy" },
+        cloudEvidence: { kind: "disabled" },
+      });
+    });
+
+    it("reports the expiry once", async () => {
+      const reported: number[] = [];
+      const provider = new MutablePolicyProvider(defaultEvaluationConstraint(), {
+        ...afterExpiry,
+        onExpired: (bundle) => reported.push(bundle.revision),
+      });
+      provider.replaceBundle(payload({ revision: 4 }));
+      await provider.constraintFor(observation);
+      await provider.constraintFor(observation);
+
+      expect(reported).toEqual([4]);
+    });
+
+    it("restores the stored bundle but still rejects a forged or fetched expired one", async () => {
+      const signed = signedBundle(payload());
+      const synchronizerFor = (signature: string) =>
+        new PolicyBundleSynchronizer({
+          endpoint: "http://127.0.0.1:7332",
+          deviceToken: "device-token",
+          provider: new MutablePolicyProvider(defaultEvaluationConstraint(), afterExpiry),
+          publicKeys: signed.publicKeys,
+          identity,
+          stateStore: {
+            policyBundleState: () => ({
+              revision: 1,
+              payloadDigest: createHash("sha256")
+                .update(canonicalJson(signed.bundle.payload), "utf8")
+                .digest("hex"),
+              dispositionRevision: 0,
+              signedBundle: { ...signed.bundle, signature },
+            }),
+            recordPolicyBundleState: () => undefined,
+          },
+          transitionApplier: { applyDispositionTransition: async () => undefined },
+          ...afterExpiry,
+          fetchImplementation: async () => Response.json(signed.bundle),
+        });
+
+      await expect(synchronizerFor(signed.bundle.signature).restore()).resolves.toMatchObject({
+        revision: 1,
+      });
+      await expect(
+        synchronizerFor(Buffer.alloc(64).toString("base64")).restore(),
+      ).rejects.toThrow("signature");
+      await expect(synchronizerFor(signed.bundle.signature).refresh()).rejects.toThrow("expired");
+    });
   });
 });

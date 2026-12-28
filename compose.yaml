@@ -11,7 +11,8 @@ services:
       timeout: 3s
       retries: 10
     ports:
-      - "5432:5432"
+      # The development password is public, so the database is reachable from this machine only.
+      - "127.0.0.1:5432:5432"
     volumes:
       - sisyphus-postgres:/var/lib/postgresql/data
       - ./docker/postgres/init-roles.sql:/docker-entrypoint-initdb.d/001-sisyphus-roles.sql:ro
