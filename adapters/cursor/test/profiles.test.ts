@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 
 import type { ToolRequestObservation } from "@sisyphus/domain";
 
-import { createCursorAdapter } from "../src/index.js";
+import { createCursorAdapter, parseCursorHookEvent } from "../src/index.js";
 import { loadFixture } from "./fixture.js";
 
 describe("Cursor capability profiles", () => {
@@ -50,6 +50,38 @@ describe("Cursor capability profiles", () => {
 
     expect(root.workItemId).not.toBe(subagent.workItemId);
     expect(root.retryBudgetId).toBe(subagent.retryBudgetId);
+  });
+
+  it("observes a failed tool call", () => {
+    const succeeded = parseCursorHookEvent(loadFixture("post-tool-use.json"));
+    if (succeeded.hook_event_name !== "postToolUse") throw new Error("invalid tool fixture");
+    const { tool_output: _output, ...common } = succeeded;
+
+    expect(
+      createCursorAdapter().parseEvent({
+        ...common,
+        hook_event_name: "postToolUseFailure",
+        error_message: "Command timed out after 30s",
+        failure_type: "timeout",
+        is_interrupt: false,
+      }),
+    ).toMatchObject({
+      kind: "tool-result",
+      outcome: { kind: "failed", summary: "Command timed out after 30s" },
+    });
+  });
+
+  it("does not offer the summary of an unfinished subagent for grading", () => {
+    const event = parseCursorHookEvent(loadFixture("subagent-stop.json"));
+    const outputFor = (status: string) => {
+      const observation = createCursorAdapter().parseEvent({ ...event, status });
+      if (observation.kind !== "subagent-stop") throw new Error("invalid subagent fixture");
+      return observation.output;
+    };
+
+    expect(outputFor("completed")).not.toBe("");
+    expect(outputFor("aborted")).toBe("");
+    expect(outputFor("error")).toBe("");
   });
 
   it("accepts only matching activation marker results", () => {

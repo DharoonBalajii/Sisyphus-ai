@@ -86,6 +86,26 @@ describe("Claude Code adapter", () => {
     });
   });
 
+  it("observes a failed tool call", () => {
+    const succeeded = parseClaudeHookEvent(loadFixture("post-tool-use.json"));
+    if (succeeded.hook_event_name !== "PostToolUse") throw new Error("invalid tool fixture");
+    const { tool_response: _response, ...common } = succeeded;
+
+    expect(
+      createClaudeCodeAdapter().parseEvent({
+        ...common,
+        hook_event_name: "PostToolUseFailure",
+        error: "Exit code 1\nError: Cannot find module 'express'",
+        is_interrupt: false,
+        duration_ms: 4_187,
+      }),
+    ).toMatchObject({
+      kind: "tool-result",
+      toolCallId: succeeded.tool_use_id,
+      outcome: { kind: "failed", summary: expect.stringContaining("Exit code 1") },
+    });
+  });
+
   it("renders native tool denial and stop continuation JSON", () => {
     const adapter = createClaudeCodeAdapter();
     const tool = adapter.parseEvent(loadFixture("pre-tool-use.json"));
@@ -125,6 +145,18 @@ describe("Claude Code adapter", () => {
       },
     });
     expect(retry).toMatchObject({ decision: "block" });
+  });
+
+  it("leaves an allowed tool call to the runtime's own permission prompt", () => {
+    const adapter = createClaudeCodeAdapter();
+    const tool = adapter.parseEvent(loadFixture("pre-tool-use.json"));
+    if (tool.kind !== "tool-request") throw new Error("invalid tool fixture");
+    expect(adapter.renderDecision<ToolRequestObservation>(tool, {
+      kind: "tool-request-decision",
+      eventId: tool.eventId,
+      enforcement: { kind: "enforced" },
+      action: "allow",
+    })).toEqual({});
   });
 
   it("leaves native permissions untouched for observation-only tool policy", () => {

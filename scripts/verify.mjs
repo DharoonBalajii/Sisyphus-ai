@@ -1,6 +1,6 @@
 import { spawnSync } from "node:child_process";
 import { existsSync } from "node:fs";
-import { readFile } from "node:fs/promises";
+import { readdir, readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -16,6 +16,13 @@ function run(command, args) {
     stdio: "inherit",
   });
   if (result.status !== 0) process.exit(result.status ?? 1);
+}
+
+/** The plugin ships built scripts, so they can fall behind the source they are built from. */
+async function pluginScripts() {
+  const directory = join(root, "plugins", "sisyphus-codex", "scripts");
+  const names = (await readdir(directory)).toSorted();
+  return (await Promise.all(names.map((name) => readFile(join(directory, name), "utf8")))).join("\0");
 }
 
 const manifestPath = join(root, "plugins", "sisyphus-codex", ".codex-plugin", "plugin.json");
@@ -34,7 +41,11 @@ run(process.execPath, ["scripts/check-boundaries.mjs"]);
 run(process.execPath, ["scripts/check-ui-style.mjs"]);
 run(pnpm, ["typecheck"]);
 run(pnpm, ["test"]);
+const committedPluginScripts = await pluginScripts();
 run(pnpm, ["build"]);
+if (committedPluginScripts !== (await pluginScripts())) {
+  throw new Error("The scripts in plugins/ were older than their source. The build has updated them: commit them too.");
+}
 run(pnpm, ["--filter", "@sisyphus/desktop", "package:dir"]);
 run(pnpm, ["--filter", "@sisyphus/desktop", "smoke:packaged-worker"]);
 

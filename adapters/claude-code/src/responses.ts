@@ -14,7 +14,7 @@ export type ClaudeHookResponse =
   | {
       readonly hookSpecificOutput: {
         readonly hookEventName: "PreToolUse";
-        readonly permissionDecision: "allow" | "deny";
+        readonly permissionDecision: "deny";
         readonly permissionDecisionReason?: string;
         readonly additionalContext?: string;
       };
@@ -74,13 +74,10 @@ export function renderClaudeDecision(
       return renderPrompt(decision, activation);
     case "tool-request-decision":
       switch (decision.action) {
+        // No output leaves the runtime's own permission prompts in place. An explicit "allow"
+        // would answer them for the user.
         case "allow":
-          return {
-            hookSpecificOutput: {
-              hookEventName: "PreToolUse",
-              permissionDecision: "allow",
-            },
-          };
+          return {};
         case "deny":
           return {
             hookSpecificOutput: {

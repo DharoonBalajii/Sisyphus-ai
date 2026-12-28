@@ -73,14 +73,65 @@ export const OpenCodeTextCompleteSchema = z.object({
   output: z.object({ text: z.string() }),
 });
 
+const SessionInfoSchema = z.object({
+  id: z.string().trim().min(1),
+  parentID: z.string().trim().min(1).nullish(),
+});
+
+const MessageInfoSchema = z.object({
+  id: z.string().trim().min(1),
+  sessionID: z.string().trim().min(1),
+  role: z.string(),
+  finish: z.string().nullish(),
+  error: z.unknown().optional(),
+  summary: z.unknown().optional(),
+});
+
+/** The bus events that show where a turn ends. The plugin's `event` hook receives many more. */
+export const OpenCodeBusEventSchema = z.discriminatedUnion("type", [
+  z.object({
+    type: z.literal("session.idle"),
+    properties: z.object({ sessionID: z.string().trim().min(1) }),
+  }),
+  z.object({
+    type: z.literal("message.updated"),
+    properties: z.object({ info: MessageInfoSchema }),
+  }),
+  z.object({
+    type: z.literal(["session.created", "session.updated", "session.deleted"]),
+    properties: z.object({ info: SessionInfoSchema }),
+  }),
+]);
+
+export const OpenCodeEventHookSchema = z.object({
+  hook_event_name: z.literal("event"),
+  input: z.object({ event: OpenCodeBusEventSchema }),
+});
+
 export const OpenCodeHookEventSchema = z.discriminatedUnion("hook_event_name", [
   OpenCodeChatMessageSchema,
   OpenCodeToolBeforeSchema,
   OpenCodeToolAfterSchema,
   OpenCodeTextCompleteSchema,
+  OpenCodeEventHookSchema,
 ]);
 
 export type OpenCodeHookEvent = z.infer<typeof OpenCodeHookEventSchema>;
+export type OpenCodeBusEvent = z.infer<typeof OpenCodeBusEventSchema>;
+export type OpenCodeChatMessage = z.infer<typeof OpenCodeChatMessageSchema>;
+export type OpenCodeTextComplete = z.infer<typeof OpenCodeTextCompleteSchema>;
+
+/** The final assistant message of a turn, put together from several plugin events. */
+export interface OpenCodeTurnCompletion {
+  readonly hook_event_name: "turn.completed";
+  readonly input: { readonly sessionID: string; readonly messageID: string };
+  readonly output: { readonly text: string };
+}
+
+/** What supervision can act on: one plugin event, or a completed turn. */
+export type OpenCodeObservedEvent =
+  | Exclude<OpenCodeHookEvent, { hook_event_name: "event" | "experimental.text.complete" }>
+  | OpenCodeTurnCompletion;
 
 export type OpenCodeNormalizationOptions = {
   readonly adapterVersion: AdapterVersion;
@@ -104,6 +155,25 @@ const ActivationMarkerOutputSchema = z.object({
 
 export function parseOpenCodeHookEvent(input: unknown): OpenCodeHookEvent {
   return OpenCodeHookEventSchema.parse(input);
+}
+
+const TURN_BUS_EVENT_TYPES: ReadonlySet<string> = new Set([
+  "session.idle",
+  "session.created",
+  "session.updated",
+  "session.deleted",
+  "message.updated",
+] satisfies OpenCodeBusEvent["type"][]);
+
+const AnyBusEventSchema = z.object({
+  hook_event_name: z.literal("event"),
+  input: z.object({ event: z.object({ type: z.string() }) }),
+});
+
+/** True for the many bus events, such as file or LSP updates, that say nothing about a turn. */
+export function isUnrelatedOpenCodeBusEvent(input: unknown): boolean {
+  const parsed = AnyBusEventSchema.safeParse(input);
+  return parsed.success && !TURN_BUS_EVENT_TYPES.has(parsed.data.input.event.type);
 }
 
 function canonicalJson(value: unknown): string {
@@ -136,8 +206,23 @@ function parseJsonText(input: string): unknown {
   }
 }
 
-function sessionIdOf(event: OpenCodeHookEvent): string {
-  return event.input.sessionID;
+function sessionIdOf(event: OpenCodeHookEvent | OpenCodeObservedEvent): string {
+  if (event.hook_event_name !== "event") return event.input.sessionID;
+  const busEvent = event.input.event;
+  switch (busEvent.type) {
+    case "session.idle":
+      return busEvent.properties.sessionID;
+    case "message.updated":
+      return busEvent.properties.info.sessionID;
+    case "session.created":
+    case "session.updated":
+    case "session.deleted":
+      return busEvent.properties.info.id;
+    default: {
+      const exhaustive: never = busEvent;
+      return exhaustive;
+    }
+  }
 }
 
 function rootAgentId(sessionId: string) {
@@ -150,7 +235,9 @@ function isTaskCompletion(
   return event.input.tool.toLowerCase() === "task";
 }
 
-export function deriveOpenCodeIdentity(event: OpenCodeHookEvent): RuntimeIdentity {
+export function deriveOpenCodeIdentity(
+  event: OpenCodeHookEvent | OpenCodeObservedEvent,
+): RuntimeIdentity {
   const rawSessionId = sessionIdOf(event);
   const sessionId = createSessionId(rawSessionId);
   if (event.hook_event_name === "tool.execute.after" && isTaskCompletion(event)) {
@@ -219,15 +306,15 @@ function promptText(event: z.infer<typeof OpenCodeChatMessageSchema>): string {
   return z.string().min(1).parse(text);
 }
 
-function eventDiscriminator(event: OpenCodeHookEvent): unknown {
+function eventDiscriminator(event: OpenCodeObservedEvent): unknown {
   switch (event.hook_event_name) {
     case "chat.message":
       return { messageId: event.input.messageID, prompt: promptText(event) };
     case "tool.execute.before":
     case "tool.execute.after":
       return { callId: event.input.callID };
-    case "experimental.text.complete":
-      return { messageId: event.input.messageID, partId: event.input.partID };
+    case "turn.completed":
+      return { messageId: event.input.messageID };
     default: {
       const exhaustive: never = event;
       return exhaustive;
@@ -235,7 +322,7 @@ function eventDiscriminator(event: OpenCodeHookEvent): unknown {
   }
 }
 
-function eventIdFor(event: OpenCodeHookEvent, turnScope: string) {
+function eventIdFor(event: OpenCodeObservedEvent, turnScope: string) {
   return createEventId(
     `opencode:${stableOpenCodeDigest({
       sessionId: sessionIdOf(event),
@@ -262,7 +349,7 @@ function summaryOf(output: string): string {
   return output.length <= 8_000 ? output : `${output.slice(0, 8_000)}\n[tool response truncated]`;
 }
 
-function observationBase(event: OpenCodeHookEvent, options: OpenCodeNormalizationOptions) {
+function observationBase(event: OpenCodeObservedEvent, options: OpenCodeNormalizationOptions) {
   const occurredAt = options.now();
   if (Number.isNaN(occurredAt.getTime())) throw new Error("now() returned an invalid date");
   const sessionId = sessionIdOf(event);
@@ -287,7 +374,7 @@ function observationBase(event: OpenCodeHookEvent, options: OpenCodeNormalizatio
 }
 
 export function normalizeOpenCodeEvent(
-  event: OpenCodeHookEvent,
+  event: OpenCodeObservedEvent,
   options: OpenCodeNormalizationOptions,
 ): HookObservation {
   const base = observationBase(event, options);
@@ -322,7 +409,7 @@ export function normalizeOpenCodeEvent(
           summary: summaryOf(event.output.output),
         },
       };
-    case "experimental.text.complete":
+    case "turn.completed":
       return {
         kind: "root-stop",
         ...base,

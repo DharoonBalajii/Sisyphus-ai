@@ -59,6 +59,17 @@ export const ClaudePostToolUseSchema = z.object({
   tool_response: JsonValueSchema,
 });
 
+// Claude Code reports a failed tool through this event instead of PostToolUse.
+export const ClaudePostToolUseFailureSchema = z.object({
+  ...commonHookFields,
+  hook_event_name: z.literal("PostToolUseFailure"),
+  tool_name: z.string().trim().min(1),
+  tool_use_id: z.string().trim().min(1),
+  tool_input: JsonValueSchema,
+  error: z.string(),
+  is_interrupt: z.boolean().optional(),
+});
+
 export const ClaudeStopSchema = z.object({
   ...commonHookFields,
   hook_event_name: z.literal("Stop"),
@@ -80,6 +91,7 @@ export const ClaudeHookEventSchema = z.discriminatedUnion("hook_event_name", [
   ClaudeUserPromptSubmitSchema,
   ClaudePreToolUseSchema,
   ClaudePostToolUseSchema,
+  ClaudePostToolUseFailureSchema,
   ClaudeStopSchema,
   ClaudeSubagentStopSchema,
 ]);
@@ -189,6 +201,7 @@ function eventDiscriminator(event: ClaudeHookEvent): unknown {
       return { prompt: event.prompt };
     case "PreToolUse":
     case "PostToolUse":
+    case "PostToolUseFailure":
       return { toolUseId: event.tool_use_id };
     case "Stop":
       return { active: event.stop_hook_active, output: event.last_assistant_message };
@@ -285,6 +298,14 @@ export function normalizeClaudeEvent(
           kind: toolSucceeded(event.tool_response) ? "succeeded" : "failed",
           summary: summaryOf(event.tool_response),
         },
+      };
+    case "PostToolUseFailure":
+      return {
+        kind: "tool-result",
+        ...base,
+        toolCallId: createToolCallId(event.tool_use_id),
+        toolName: event.tool_name,
+        outcome: { kind: "failed", summary: summaryOf(event.error) },
       };
     case "Stop":
       return {

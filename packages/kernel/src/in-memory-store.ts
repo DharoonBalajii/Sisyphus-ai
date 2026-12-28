@@ -13,6 +13,13 @@ import type {
 } from "./ports.js";
 import type { RetryBudgetState, SkillStanding, WorkItemState } from "./state.js";
 
+/** A map write that can be undone when the surrounding transaction throws. */
+function setWithUndo<K, V>(map: Map<K, V>, key: K, value: V, undo: (() => void)[]): void {
+  const previous = map.get(key);
+  undo.push(previous === undefined ? () => map.delete(key) : () => map.set(key, previous));
+  map.set(key, value);
+}
+
 export class InMemorySupervisionStore implements SupervisionStore {
   readonly #decisions = new Map<RuntimeEventId, PersistedEventDecision>();
   readonly #workItems = new Map<WorkItemId, WorkItemState>();
@@ -22,36 +29,42 @@ export class InMemorySupervisionStore implements SupervisionStore {
   readonly #windowStarts = new Map<SkillVersionId, number>();
 
   async transaction<T>(operation: (transaction: SupervisionTransaction) => T): Promise<T> {
+    const undo: (() => void)[] = [];
     const transaction: SupervisionTransaction = {
       getDecision: (eventId) => this.#decisions.get(eventId),
       putDecision: (eventId, persisted) => {
-        this.#decisions.set(eventId, persisted);
+        setWithUndo(this.#decisions, eventId, persisted, undo);
       },
       getWorkItem: (workItemId) => this.#workItems.get(workItemId) ?? {},
       putWorkItem: (workItemId, state) => {
-        this.#workItems.set(workItemId, state);
+        setWithUndo(this.#workItems, workItemId, state, undo);
       },
       getRetryBudget: (retryBudgetId) =>
         this.#retryBudgets.get(retryBudgetId) ?? { retryDirectives: 0 },
       putRetryBudget: (retryBudgetId, state) => {
-        this.#retryBudgets.set(retryBudgetId, state);
+        setWithUndo(this.#retryBudgets, retryBudgetId, state, undo);
       },
       getSkillStanding: (skillVersionId) =>
         this.#standings.get(skillVersionId) ?? { disposition: "active" },
       putSkillStanding: (skillVersionId, standing) => {
-        this.#standings.set(skillVersionId, standing);
+        setWithUndo(this.#standings, skillVersionId, standing, undo);
       },
       listSkillCompletions: (skillVersionId) =>
         this.#completions.get(skillVersionId) ?? [],
       appendSkillCompletion: (record) => {
         const existing = this.#completions.get(record.skillVersionId) ?? [];
-        this.#completions.set(record.skillVersionId, [...existing, record]);
+        setWithUndo(this.#completions, record.skillVersionId, [...existing, record], undo);
       },
       getSkillWindowStart: (skillVersionId) => this.#windowStarts.get(skillVersionId) ?? 0,
       putSkillWindowStart: (skillVersionId, offset) => {
-        this.#windowStarts.set(skillVersionId, offset);
+        setWithUndo(this.#windowStarts, skillVersionId, offset, undo);
       },
     };
-    return operation(transaction);
+    try {
+      return operation(transaction);
+    } catch (error: unknown) {
+      for (const revert of undo.reverse()) revert();
+      throw error;
+    }
   }
 }

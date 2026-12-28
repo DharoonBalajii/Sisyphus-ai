@@ -27,12 +27,16 @@ import {
 
 import {
   deriveOpenCodeIdentity,
+  isUnrelatedOpenCodeBusEvent,
   normalizeOpenCodeEvent,
   parseOpenCodeHookEvent,
   stableOpenCodeDigest,
   verifyOpenCodeSkillActivation,
+  type OpenCodeHookEvent,
+  type OpenCodeObservedEvent,
 } from "./opencode-wire.js";
 import { renderOpenCodeDecision } from "./responses.js";
+import { OpenCodeTurnTracker } from "./turn-tracker.js";
 
 const VersionSchema = z.string().trim().min(1);
 
@@ -44,10 +48,8 @@ export type OpenCodeAdapterOptions = {
   readonly turnCorrelation?: OpenCodeTurnCorrelationStore;
 };
 
-type ParsedOpenCodeEvent = ReturnType<typeof parseOpenCodeHookEvent>;
-
 export interface OpenCodeTurnCorrelationStore {
-  scopeFor(event: ParsedOpenCodeEvent): string;
+  scopeFor(event: OpenCodeObservedEvent): string;
   close(input: { readonly sessionId: string; readonly retryBudgetId: string }): void;
 }
 
@@ -55,7 +57,7 @@ export class InMemoryOpenCodeTurnCorrelationStore implements OpenCodeTurnCorrela
   readonly #active = new Map<string, string>();
   readonly #sequences = new Map<string, number>();
 
-  scopeFor(event: ParsedOpenCodeEvent): string {
+  scopeFor(event: OpenCodeObservedEvent): string {
     const sessionId = event.input.sessionID;
     if (event.hook_event_name === "chat.message") {
       const nextSequence = (this.#sequences.get(sessionId) ?? 0) + 1;
@@ -75,7 +77,7 @@ export class InMemoryOpenCodeTurnCorrelationStore implements OpenCodeTurnCorrela
     const active = this.#active.get(sessionId);
     if (active !== undefined) return active;
     const scope =
-      event.hook_event_name === "experimental.text.complete"
+      event.hook_event_name === "turn.completed"
         ? `orphan-message-${event.input.messageID}`
         : `orphan-call-${event.input.callID}`;
     this.#active.set(sessionId, scope);
@@ -129,6 +131,7 @@ export class OpenCodeRuntimeAdapter implements AgentRuntimeAdapter {
   readonly #capabilities: RuntimeCapabilitySnapshot;
   readonly #now: () => Date;
   readonly #turnCorrelation: OpenCodeTurnCorrelationStore;
+  readonly #turns = new OpenCodeTurnTracker();
   readonly #installations = new Map<string, AdapterInstallation>();
   readonly #installationRequestDigests = new Map<string, string>();
 
@@ -192,15 +195,54 @@ export class OpenCodeRuntimeAdapter implements AgentRuntimeAdapter {
     this.#installationRequestDigests.delete(request.installationId);
   }
 
-  parseEvent(input: UnknownRuntimeEvent): HookObservation {
-    const event = parseOpenCodeHookEvent(input);
-    return normalizeOpenCodeEvent(event, {
+  /**
+   * Takes every event in the order the plugin receives it: the chat and tool hooks,
+   * `experimental.text.complete`, and everything from the `event` hook. Returns undefined for an
+   * event that supervision does not act on, or that only adds to the picture of the current turn.
+   */
+  observe(input: UnknownRuntimeEvent): HookObservation | undefined {
+    if (isUnrelatedOpenCodeBusEvent(input)) return undefined;
+    const observed = this.#observedEvent(parseOpenCodeHookEvent(input));
+    if (observed === undefined) return undefined;
+    const observation = normalizeOpenCodeEvent(observed, {
       adapterVersion: this.#adapterVersion,
       capabilities: this.#capabilities,
       runtimeInstallation: this.installationIdentity,
       now: this.#now,
-      turnScope: this.#turnCorrelation.scopeFor(event),
+      turnScope: this.#turnCorrelation.scopeFor(observed),
     });
+    if (observed.hook_event_name === "turn.completed") {
+      this.#turns.markGraded(observed.input.sessionID, observation.eventId);
+    }
+    return observation;
+  }
+
+  parseEvent(input: UnknownRuntimeEvent): HookObservation {
+    const observation = this.observe(input);
+    if (observation === undefined) {
+      throw new Error("This OpenCode event does not complete a turn; pass it to observe().");
+    }
+    return observation;
+  }
+
+  #observedEvent(event: OpenCodeHookEvent): OpenCodeObservedEvent | undefined {
+    switch (event.hook_event_name) {
+      case "chat.message":
+        this.#turns.startTurn(event);
+        return event;
+      case "tool.execute.before":
+      case "tool.execute.after":
+        return event;
+      case "experimental.text.complete":
+        this.#turns.recordText(event);
+        return undefined;
+      case "event":
+        return this.#turns.recordBusEvent(event.input.event);
+      default: {
+        const exhaustive: never = event;
+        return exhaustive;
+      }
+    }
   }
 
   renderDecision<E extends HookObservation>(
@@ -217,6 +259,7 @@ export class OpenCodeRuntimeAdapter implements AgentRuntimeAdapter {
         sessionId: event.identity.sessionId,
         retryBudgetId: event.retryBudgetId,
       });
+      this.#turns.close(event.identity.sessionId, event.eventId);
     }
     return renderOpenCodeDecision(
       decision,

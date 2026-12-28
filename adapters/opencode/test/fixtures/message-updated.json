@@ -1,0 +1,23 @@
+{
+  "hook_event_name": "event",
+  "input": {
+    "event": {
+      "id": "event-1",
+      "type": "message.updated",
+      "properties": {
+        "sessionID": "opencode-session-1",
+        "info": {
+          "id": "assistant-message-1",
+          "sessionID": "opencode-session-1",
+          "role": "assistant",
+          "parentID": "message-1",
+          "time": {
+            "created": 1,
+            "completed": 2
+          },
+          "finish": "stop"
+        }
+      }
+    }
+  }
+}

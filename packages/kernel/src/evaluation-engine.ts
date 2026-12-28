@@ -22,6 +22,26 @@ function errorMessage(error: unknown): string {
 
 export const DEFAULT_JUDGE_TIMEOUT_MILLISECONDS = 8_000;
 
+const DEADLINE_EXPIRED = Symbol("evaluation deadline expired");
+
+interface Deadline {
+  readonly signal: AbortSignal;
+  readonly expired: Promise<typeof DEADLINE_EXPIRED>;
+  clear(): void;
+}
+
+function startDeadline(milliseconds: number): Deadline {
+  const controller = new AbortController();
+  let handle: ReturnType<typeof setTimeout> | undefined;
+  const expired = new Promise<typeof DEADLINE_EXPIRED>((resolve) => {
+    handle = setTimeout(() => {
+      resolve(DEADLINE_EXPIRED);
+      controller.abort();
+    }, milliseconds);
+  });
+  return { signal: controller.signal, expired, clear: () => clearTimeout(handle) };
+}
+
 export class EvaluationEngine {
   readonly #deterministicEvaluators: readonly DeterministicEvaluator[];
   readonly #judge: EvaluationJudge | undefined;
@@ -60,12 +80,35 @@ export class EvaluationEngine {
         reason: "runtime did not provide completion output evidence",
       };
     }
+    // Checks and judge share one deadline. The hook stops listening shortly after it, and a
+    // retry the hook never receives would still use up the retry budget.
+    const deadline = startDeadline(this.#judgeTimeoutMs);
+    try {
+      return await this.#evaluateWithin(deadline, observation, constraint);
+    } finally {
+      deadline.clear();
+    }
+  }
+
+  async #evaluateWithin(
+    deadline: Deadline,
+    observation: StopObservation,
+    constraint: EvaluationConstraint,
+  ): Promise<EvaluationAssessment> {
     const findings: EvaluationFinding[] = [];
     for (const evaluator of this.#deterministicEvaluators) {
       try {
-        const result = DeterministicCheckResultSchema.parse(
-          await evaluator.evaluate({ observation, constraint }),
-        );
+        const candidate = await Promise.race([
+          evaluator.evaluate({ observation, constraint, signal: deadline.signal }),
+          deadline.expired,
+        ]);
+        if (candidate === DEADLINE_EXPIRED) {
+          return {
+            kind: "inconclusive",
+            reason: `deterministic evaluator ${evaluator.id} exceeded the ${this.#judgeTimeoutMs}ms evaluation deadline`,
+          };
+        }
+        const result = DeterministicCheckResultSchema.parse(candidate);
         if (result.checkId !== evaluator.id) {
           return {
             kind: "inconclusive",
@@ -84,11 +127,7 @@ export class EvaluationEngine {
     if (findings.length > 0) return { kind: "fail", findings };
     if (this.#judge === undefined) return { kind: "pass" };
 
-    let timeoutHandle: ReturnType<typeof setTimeout> | undefined;
     try {
-      const timeout = new Promise<{ readonly kind: "timeout" }>((resolve) => {
-        timeoutHandle = setTimeout(() => resolve({ kind: "timeout" }), this.#judgeTimeoutMs);
-      });
       const judge = this.#judge;
       const evaluation = judge
         .evaluate({ observation, constraint })
@@ -96,8 +135,8 @@ export class EvaluationEngine {
           kind: "result",
           result,
         }));
-      const invocation = await Promise.race([evaluation, timeout]);
-      if (invocation.kind === "timeout") {
+      const invocation = await Promise.race([evaluation, deadline.expired]);
+      if (invocation === DEADLINE_EXPIRED) {
         void evaluation
           .then(({ result }) => this.#recordLateAdvisory(observation, constraint, result))
           .catch(() => undefined);
@@ -149,8 +188,6 @@ export class EvaluationEngine {
       }
     } catch (error: unknown) {
       return { kind: "inconclusive", reason: `judge failed: ${errorMessage(error)}` };
-    } finally {
-      if (timeoutHandle !== undefined) clearTimeout(timeoutHandle);
     }
   }
 

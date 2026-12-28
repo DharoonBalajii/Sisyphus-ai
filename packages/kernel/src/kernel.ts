@@ -286,7 +286,13 @@ function recordCompletedOutcome(input: {
   const windowStart = input.transaction.getSkillWindowStart(skillVersionId);
   const window = evaluateQuarantineWindow(allCompletions.slice(windowStart));
   const standing = input.transaction.getSkillStanding(skillVersionId);
-  if (window.shouldQuarantine && standing.disposition !== "revoked") {
+  // Work that started before a quarantine can still finish after it. That completion counts
+  // towards the history, but it is not a second quarantine.
+  if (
+    window.shouldQuarantine &&
+    standing.disposition !== "revoked" &&
+    standing.disposition !== "quarantined"
+  ) {
     input.transaction.putSkillStanding(skillVersionId, {
       disposition: "quarantined",
       quarantinedAt: input.event.occurredAt,
