@@ -3,3 +3,6 @@ packages:
   - "packages/*"
   - "adapters/*"
 
+overrides:
+  # Electron's installer unpacks its download with yauzl 2, which stops halfway on Node.js 26 without an error.
+  "extract-zip>yauzl": "^3.2.0"

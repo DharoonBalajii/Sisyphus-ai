@@ -1,17 +1,21 @@
 import {
   DashboardApp,
   HostContextSchema,
+  SisyphusApiError,
+  skillSourceMovedCode,
   type HostContext,
   type SisyphusDataClient,
 } from "@sisyphus/ui";
 import React, {
   type FormEvent,
+  type ReactNode,
   useEffect,
   useMemo,
   useState,
 } from "react";
 import { createRoot } from "react-dom/client";
 import "@sisyphus/ui/styles.css";
+import { LocalRunScreen } from "./LocalRunScreen.js";
 import "./renderer.css";
 
 function dataClient(): SisyphusDataClient {
@@ -26,7 +30,12 @@ function dataClient(): SisyphusDataClient {
     setEngineeringExecutionBackend: (input) => window.sisyphusDesktop.setEngineeringExecutionBackend(input),
     listSkillRegistry: () => window.sisyphusDesktop.listSkillRegistry(),
     getSkillRegistryDetail: (skillId) => window.sisyphusDesktop.getSkillRegistryDetail(skillId),
-    syncSkillRegistry: () => window.sisyphusDesktop.syncSkillRegistry(),
+    syncSkillRegistry: async (input = {}) => {
+      const outcome = await window.sisyphusDesktop.syncSkillRegistry(input);
+      if (outcome.kind === "synchronized") return outcome.result;
+      throw new SisyphusApiError(outcome.message, 409, undefined, skillSourceMovedCode);
+    },
+    activateCustomSkill: (skillId) => window.sisyphusDesktop.activateCustomSkill(skillId),
     previewSkillRegistrySync: () => window.sisyphusDesktop.previewSkillRegistrySync(),
     createCustomSkill: (input) => window.sisyphusDesktop.createCustomSkill(input),
     resolveSkillImprovementProposal: (skillId, proposalId, input) =>
@@ -43,6 +52,7 @@ function DesktopApp() {
   >("checking");
   const [client, setClient] = useState<SisyphusDataClient>();
   const [startupError, setStartupError] = useState<string>();
+  const [connected, setConnected] = useState(true);
   const [hostContext, setHostContext] = useState<HostContext>(() =>
     HostContextSchema.parse({
       kind: "desktop",
@@ -105,9 +115,7 @@ function DesktopApp() {
         if (!active) return;
         setHostContext(nextContext);
         if (source === "unavailable") {
-          setStartupError(
-            "Connect the Sisyphus control plane. Set SISYPHUS_API_URL and SISYPHUS_DESKTOP_API_TOKEN together, then restart the desktop app.",
-          );
+          setConnected(false);
           return;
         }
         setClient(remoteClient);
@@ -140,20 +148,52 @@ function DesktopApp() {
     );
   }
 
-  if (startupError !== undefined) {
-    return <main className="desktop-bootstrap desktop-bootstrap--error">{startupError}</main>;
-  }
-  if (client === undefined) {
-    return <main className="desktop-bootstrap">Connecting to Sisyphus…</main>;
-  }
+  return <DesktopShell dashboard={dashboard()} />;
 
+  function dashboard(): ReactNode {
+    if (startupError !== undefined) {
+      return <main className="desktop-bootstrap desktop-bootstrap--error">{startupError}</main>;
+    }
+    if (!connected) {
+      return (
+        <main className="desktop-bootstrap">
+          This tab shows the work of a team and needs its control plane. Set SISYPHUS_API_URL and
+          SISYPHUS_DESKTOP_API_TOKEN together, then restart the app. Runs on this computer work without it.
+        </main>
+      );
+    }
+    if (client === undefined) {
+      return <main className="desktop-bootstrap">Connecting to Sisyphus…</main>;
+    }
+    return (
+      <DashboardApp
+        key={client.dataSource.kind}
+        client={client}
+        hostContext={hostContext}
+        readLocalEvidence={(eventId) => window.sisyphusDesktop.getLocalEvidence(eventId)}
+      />
+    );
+  }
+}
+
+function DesktopShell({ dashboard }: { dashboard: ReactNode }) {
+  const [tab, setTab] = useState<"runs" | "dashboard">("runs");
+  const [busy, setBusy] = useState(false);
   return (
-    <DashboardApp
-      key={client.dataSource.kind}
-      client={client}
-      hostContext={hostContext}
-      readLocalEvidence={(eventId) => window.sisyphusDesktop.getLocalEvidence(eventId)}
-    />
+    <div className="desktop-shell">
+      <nav className="desktop-tabs" aria-label="Sisyphus">
+        <span className="sisyphus-logo desktop-tabs__logo" aria-hidden="true" />
+        <button aria-current={tab === "runs" ? "page" : undefined} type="button" onClick={() => setTab("runs")}>
+          This computer{busy ? <span className="desktop-tabs__busy"> · working</span> : null}
+        </button>
+        <button aria-current={tab === "dashboard" ? "page" : undefined} type="button" onClick={() => setTab("dashboard")}>
+          Team dashboard
+        </button>
+      </nav>
+      {/* Hidden rather than removed, so that a half-written request survives a look at the other tab. */}
+      <LocalRunScreen hidden={tab !== "runs"} onBusy={setBusy} />
+      {tab === "dashboard" ? dashboard : null}
+    </div>
   );
 }
 

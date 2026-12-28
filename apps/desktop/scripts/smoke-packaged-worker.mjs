@@ -30,7 +30,7 @@ function freePort() {
 
 async function defaultResourcesDirectory() {
   const desktopDirectory = resolve(import.meta.dirname, "..");
-  const outputDirectory = resolve(desktopDirectory, "dist");
+  const outputDirectory = resolve(desktopDirectory, "release");
   if (process.platform === "win32") {
     return resolve(outputDirectory, "win-unpacked", "resources");
   }
