@@ -1,5 +1,5 @@
 import type { AgentPatchProposal, EngineeringRequirement } from "@sisyphus/domain";
-import type { WorkforcePlan } from "./openrouter.js";
+import type { WorkforcePlan } from "./workforce-planning.js";
 
 type LocalSiteBrief = {
   readonly kind: "storefront" | "audio" | "account" | "launch";

@@ -11,6 +11,7 @@
     "check": "turbo run check test build",
     "check:ui": "node scripts/check-ui-style.mjs",
     "dev": "turbo run dev --parallel",
+    "sisyphus": "node apps/orchestrator/dist/cli.js",
     "test": "turbo run test",
     "typecheck": "turbo run typecheck",
     "verify": "node scripts/verify.mjs"
@@ -23,4 +24,3 @@
     "vitest": "^3.2.4"
   }
 }
-

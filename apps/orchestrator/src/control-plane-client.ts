@@ -1,5 +1,6 @@
 import { EngineeringModelTierSchema } from "@sisyphus/domain";
 import { z } from "zod";
+import { abortableDelay } from "./failures.js";
 import {
   EngineeringExecutionBackendSchema,
   EngineeringEventSummarySchema,
@@ -189,15 +190,7 @@ export class ControlPlaneClient {
     body: unknown;
     schema: z.ZodType<T>;
   }): Promise<T> {
-    const response = await fetch(`${this.apiUrl}${input.path}`, {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        "X-Sisyphus-Orchestrator-Token": this.orchestratorToken,
-      },
-      body: JSON.stringify(input.body),
-      signal: AbortSignal.timeout(15_000),
-    });
+    const response = await this.#send(input);
     const payload: unknown = await response.json().catch(() => undefined);
     if (!response.ok) {
       const message = z
@@ -211,5 +204,33 @@ export class ControlPlaneClient {
       );
     }
     return input.schema.parse(payload);
+  }
+
+  /**
+   * A short control-plane outage must not throw away a long agent run. Sending the same
+   * update again is safe because the control plane ignores event IDs it already has.
+   */
+  async #send(input: { readonly path: string; readonly body: unknown }): Promise<Response> {
+    const maximumRetries = input.path.endsWith("/lease") ? 0 : 4;
+    for (let retry = 0; ; retry += 1) {
+      let failure: unknown;
+      try {
+        const response = await fetch(`${this.apiUrl}${input.path}`, {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            "X-Sisyphus-Orchestrator-Token": this.orchestratorToken,
+          },
+          body: JSON.stringify(input.body),
+          signal: AbortSignal.timeout(15_000),
+        });
+        if (retry >= maximumRetries || (response.status < 500 && response.status !== 429)) return response;
+        await response.body?.cancel();
+      } catch (error: unknown) {
+        failure = error;
+      }
+      if (retry >= maximumRetries) throw failure;
+      await abortableDelay(Math.min(8_000, 500 * 2 ** retry));
+    }
   }
 }
