@@ -1,4 +1,6 @@
 import { createHash, randomUUID } from "node:crypto";
+import { mkdir } from "node:fs/promises";
+import { join } from "node:path";
 import {
   CreateEngineeringTaskSchema,
   type EngineeringModelTier,
@@ -15,7 +17,16 @@ import {
   type EngineeringEventSummary,
   type EngineeringOperationSummary,
 } from "@sisyphus/ui/contracts";
-import type { EngineeringEventJournal } from "./engineering-event-journal.js";
+import {
+  FileEngineeringEventJournal,
+  type EngineeringEventJournal,
+} from "./engineering-event-journal.js";
+import {
+  FileEngineeringTaskSnapshot,
+  type EngineeringTaskPersistence,
+  type EngineeringTaskSnapshot,
+} from "./engineering-task-snapshot.js";
+import { acquireProcessLock, errorCode } from "./process-lock.js";
 
 export interface EngineeringTaskLease {
   readonly tenantId: string;
@@ -87,14 +98,41 @@ export interface EngineeringTaskStore {
   }): Promise<boolean>;
 }
 
-interface StoredEngineeringTask {
-  request: string;
-  modelTier: EngineeringModelTier;
-  operation: EngineeringOperationSummary;
-  leaseId: string | undefined;
-  leaseExpiresAt: number | undefined;
-  executionGeneration: number | undefined;
+interface LeaseIdentity {
+  readonly id: string;
+  readonly executionGeneration: number;
 }
+
+interface ActiveLease extends LeaseIdentity {
+  readonly expiresAt: number;
+  readonly durationMs: number;
+}
+
+interface StoredEngineeringTask {
+  readonly tenantId: string;
+  readonly request: string;
+  readonly modelTier: EngineeringModelTier;
+  readonly operation: EngineeringOperationSummary;
+  readonly lease: ActiveLease | null;
+  /** The lease that finished the task, so a repeated final update is still recognized. */
+  readonly closedLease: LeaseIdentity | null;
+  readonly leaseAttempts: number;
+  readonly recentEventIds: readonly string[];
+}
+
+export interface EngineeringTaskStoreOptions {
+  readonly persistence?: EngineeringTaskPersistence;
+  readonly restored?: EngineeringTaskSnapshot;
+  readonly onPersistenceError?: (message: string) => void;
+}
+
+/** A task is leased again after a lost worker, but not endlessly. */
+export const MAXIMUM_LEASE_ATTEMPTS = 3;
+// One update carries at most 100 events, so this always covers the update being retried.
+const RECENT_EVENT_IDS = 200;
+// Heartbeats arrive every few seconds. Renewing only after a tenth of the lease has
+// passed keeps the durable expiry current without a disk write for each heartbeat.
+const RENEWAL_THRESHOLD = 0.9;
 
 const terminalStatuses = new Set<EngineeringOperationSummary["status"]>([
   "approved",
@@ -144,7 +182,17 @@ export class InMemoryEngineeringTaskStore implements EngineeringTaskStore {
   readonly #eventsByTenant = new Map<string, EngineeringEventSummary[]>();
   readonly #executionByTenant = new Map<string, EngineeringExecutionState>();
 
-  public constructor(private readonly journal?: EngineeringEventJournal) {}
+  public constructor(
+    private readonly journal?: EngineeringEventJournal,
+    private readonly options: EngineeringTaskStoreOptions = {},
+  ) {
+    for (const { tenantId, execution } of options.restored?.executions ?? []) {
+      this.#executionByTenant.set(tenantId, execution);
+    }
+    for (const task of options.restored?.tasks ?? []) {
+      this.#tasks.set(taskKey(task.tenantId, task.operation.id), task);
+    }
+  }
 
   public async create(input: {
     tenantId: string;
@@ -171,14 +219,24 @@ export class InMemoryEngineeringTaskStore implements EngineeringTaskStore {
       sandbox: { status: "not-started", buildId: null, detectedPort: null },
       evidence: [],
     });
-    this.#tasks.set(taskKey(input.tenantId, id), {
+    const key = taskKey(input.tenantId, id);
+    this.#tasks.set(key, {
+      tenantId: input.tenantId,
       request,
       modelTier,
       operation,
-      leaseId: undefined,
-      leaseExpiresAt: undefined,
-      executionGeneration: undefined,
+      lease: null,
+      closedLease: null,
+      leaseAttempts: 0,
+      recentEventIds: [],
     });
+    try {
+      await this.#persist();
+    } catch (error: unknown) {
+      // The caller is told the task was not accepted, so it must not run later.
+      this.#tasks.delete(key);
+      throw error;
+    }
     await this.#recordEvents(input.tenantId, [
       initialEvent({ taskId: id, occurredAt, request, modelTier }),
     ]);
@@ -190,7 +248,7 @@ export class InMemoryEngineeringTaskStore implements EngineeringTaskStore {
     canManageExecution: boolean;
   }): Promise<EngineeringDashboard> {
     const operations = [...this.#tasks.entries()]
-      .filter(([key]) => key.startsWith(`${input.tenantId}\u0000`))
+      .filter(([, task]) => task.tenantId === input.tenantId)
       .map(([, task]) => task.operation)
       .sort((left, right) => Date.parse(right.updatedAt) - Date.parse(left.updatedAt));
     const persistedEvents = await this.journal
@@ -209,10 +267,10 @@ export class InMemoryEngineeringTaskStore implements EngineeringTaskStore {
 
   public async clearHistory(input: { tenantId: string }): Promise<{ removedTaskCount: number; removedEventCount: number }> {
     const removedTaskIds = [...this.#tasks.entries()]
-      .filter(([key, task]) => key.startsWith(`${input.tenantId}\u0000`) && terminalStatuses.has(task.operation.status))
+      .filter(([, task]) => task.tenantId === input.tenantId && terminalStatuses.has(task.operation.status))
       .map(([, task]) => task.operation.id);
     const activeTaskIds = [...this.#tasks.entries()]
-      .filter(([key, task]) => key.startsWith(`${input.tenantId}\u0000`) && !terminalStatuses.has(task.operation.status))
+      .filter(([, task]) => task.tenantId === input.tenantId && !terminalStatuses.has(task.operation.status))
       .map(([, task]) => task.operation.id);
     const activeTaskIdSet = new Set(activeTaskIds);
     for (const taskId of removedTaskIds) {
@@ -227,6 +285,7 @@ export class InMemoryEngineeringTaskStore implements EngineeringTaskStore {
         (event) => activeTaskIdSet.has(event.taskId),
       ),
     );
+    await this.#persist();
     const persistedRemovedEventCount = await this.journal?.clearPromptHistory({
       tenantId: input.tenantId,
       preserveTaskIds: activeTaskIds,
@@ -246,39 +305,55 @@ export class InMemoryEngineeringTaskStore implements EngineeringTaskStore {
     const execution = this.#executionState(input.tenantId);
     if (execution.status !== "running") return undefined;
     const now = input.now.getTime();
-    const candidate = [...this.#tasks.entries()]
-      .filter(([key, task]) => {
-        if (!key.startsWith(`${input.tenantId}\u0000`)) return false;
-        if (terminalStatuses.has(task.operation.status)) return false;
-        return task.leaseExpiresAt === undefined || task.leaseExpiresAt <= now;
-      })
-      .sort(([, left], [, right]) => Date.parse(left.operation.createdAt) - Date.parse(right.operation.createdAt))[0];
-    if (candidate === undefined) return undefined;
+    const candidates = [...this.#tasks.entries()]
+      .filter(
+        ([, task]) =>
+          task.tenantId === input.tenantId &&
+          !terminalStatuses.has(task.operation.status) &&
+          (task.lease === null || task.lease.expiresAt <= now),
+      )
+      .sort(([, left], [, right]) => Date.parse(left.operation.createdAt) - Date.parse(right.operation.createdAt));
 
-    const [key, task] = candidate;
-    const operation = EngineeringOperationSummarySchema.parse({
-      ...task.operation,
-      status: task.operation.status === "queued" ? "planning" : task.operation.status,
-      updatedAt: input.now.toISOString(),
-    });
-    const stored = {
-      ...task,
-      operation,
-      leaseId: input.leaseId,
-      leaseExpiresAt: now + input.leaseDurationMs,
-      executionGeneration: execution.generation,
-    } satisfies StoredEngineeringTask;
-    this.#tasks.set(key, stored);
-    return {
-      tenantId: input.tenantId,
-      taskId: operation.id,
-      request: stored.request,
-      modelTier: stored.modelTier,
-      leaseId: input.leaseId,
-      executionGeneration: execution.generation,
-      executionBackend: execution.backend,
-      operation,
-    };
+    const abandonedEvents: EngineeringEventSummary[] = [];
+    let leased: EngineeringTaskLease | undefined;
+    for (const [key, task] of candidates) {
+      if (task.leaseAttempts >= MAXIMUM_LEASE_ATTEMPTS) {
+        abandonedEvents.push(this.#blockAbandonedTask(key, task, input.now));
+        continue;
+      }
+      const operation = EngineeringOperationSummarySchema.parse({
+        ...task.operation,
+        status: task.operation.status === "queued" ? "planning" : task.operation.status,
+        updatedAt: input.now.toISOString(),
+      });
+      this.#tasks.set(key, {
+        ...task,
+        operation,
+        lease: {
+          id: input.leaseId,
+          executionGeneration: execution.generation,
+          expiresAt: now + input.leaseDurationMs,
+          durationMs: input.leaseDurationMs,
+        },
+        leaseAttempts: task.leaseAttempts + 1,
+      });
+      leased = {
+        tenantId: input.tenantId,
+        taskId: operation.id,
+        request: task.request,
+        modelTier: task.modelTier,
+        leaseId: input.leaseId,
+        executionGeneration: execution.generation,
+        executionBackend: execution.backend,
+        operation,
+      };
+      break;
+    }
+    if (leased !== undefined || abandonedEvents.length > 0) {
+      await this.#persistOrReport();
+      await this.#recordEvents(input.tenantId, abandonedEvents);
+    }
+    return leased;
   }
 
   public async updateLeasedTask(input: {
@@ -292,35 +367,43 @@ export class InMemoryEngineeringTaskStore implements EngineeringTaskStore {
   }): Promise<boolean> {
     const key = taskKey(input.tenantId, input.taskId);
     const existing = this.#tasks.get(key);
-    if (
-      existing === undefined ||
-      existing.leaseId !== input.leaseId ||
-      existing.executionGeneration !== input.executionGeneration ||
-      existing.leaseExpiresAt === undefined ||
-      existing.leaseExpiresAt < input.now.getTime() ||
-      this.#executionState(input.tenantId).status !== "running" ||
-      this.#executionState(input.tenantId).generation !== input.executionGeneration ||
-      input.operation.id !== input.taskId
-    ) {
-      return false;
+    if (existing === undefined || input.operation.id !== input.taskId) return false;
+    const known = new Set(existing.recentEventIds);
+    const newEvents = input.events
+      .map((event) => EngineeringEventSummarySchema.parse(event))
+      .filter((event) => {
+        if (known.has(event.id)) return false;
+        known.add(event.id);
+        return true;
+      });
+    if (isSameLease(existing.closedLease, input)) {
+      // The response to the final update was lost, and the worker sent it again.
+      return newEvents.length === 0 && existing.operation.status === input.operation.status;
     }
-    const operation = EngineeringOperationSummarySchema.parse({
-      ...input.operation,
-      updatedAt: input.now.toISOString(),
-    });
-    const events = input.events.map((event) => EngineeringEventSummarySchema.parse(event));
+    const lease = this.#currentLease(existing, input);
+    if (lease === undefined) return false;
+    const replayed = input.events.length > 0 && newEvents.length === 0;
+    const operation = replayed
+      ? existing.operation
+      : EngineeringOperationSummarySchema.parse({
+          ...input.operation,
+          updatedAt: input.now.toISOString(),
+        });
+    const finished = terminalStatuses.has(operation.status);
     this.#tasks.set(key, {
       ...existing,
       operation,
-      leaseId: terminalStatuses.has(operation.status) ? undefined : existing.leaseId,
-      leaseExpiresAt: terminalStatuses.has(operation.status)
-        ? undefined
-        : existing.leaseExpiresAt,
-      executionGeneration: terminalStatuses.has(operation.status)
-        ? undefined
-        : existing.executionGeneration,
+      lease: finished ? null : renewedLease(lease, input.now),
+      closedLease: finished
+        ? { id: lease.id, executionGeneration: lease.executionGeneration }
+        : null,
+      recentEventIds: [
+        ...existing.recentEventIds,
+        ...newEvents.map((event) => event.id),
+      ].slice(-RECENT_EVENT_IDS),
     });
-    await this.#recordEvents(input.tenantId, events);
+    await this.#persistOrReport();
+    await this.#recordEvents(input.tenantId, newEvents);
     return true;
   }
 
@@ -331,6 +414,11 @@ export class InMemoryEngineeringTaskStore implements EngineeringTaskStore {
     now: Date;
   }): Promise<EngineeringExecutionState> {
     const current = this.#executionState(input.tenantId);
+    // A new generation cancels running leases, so a repeated request must not create one.
+    if (current.status === input.status) {
+      await this.#persist();
+      return current;
+    }
     const next = EngineeringExecutionStateSchema.parse({
       status: input.status,
       backend: current.backend,
@@ -340,34 +428,17 @@ export class InMemoryEngineeringTaskStore implements EngineeringTaskStore {
     });
     this.#executionByTenant.set(input.tenantId, next);
     if (next.status === "stopped") {
-      const blockedAt = input.now.toISOString();
       const events: EngineeringEventSummary[] = [];
       for (const [key, task] of this.#tasks.entries()) {
-        if (!key.startsWith(`${input.tenantId}\u0000`) || task.leaseId === undefined || terminalStatuses.has(task.operation.status)) {
+        if (task.tenantId !== input.tenantId || task.lease === null || terminalStatuses.has(task.operation.status)) {
           continue;
         }
-        const operation = EngineeringOperationSummarySchema.parse({
-          ...task.operation,
-          status: "blocked",
-          updatedAt: blockedAt,
-          safety: { status: "blocked", findings: task.operation.safety.findings },
-          sandbox: {
-            ...task.operation.sandbox,
-            status: "blocked",
-          },
-        });
-        this.#tasks.set(key, {
-          ...task,
-          operation,
-          leaseId: undefined,
-          leaseExpiresAt: undefined,
-          executionGeneration: undefined,
-        });
+        this.#tasks.set(key, blockedTask(task, input.now));
         events.push(
           engineeringEvent({
-            taskId: operation.id,
+            taskId: task.operation.id,
             type: "WORKFLOW_BLOCKED",
-            occurredAt: blockedAt,
+            occurredAt: input.now.toISOString(),
             summary: "Execution was stopped by a tenant administrator; the active worker lease was cancelled.",
             payload: { reason: "execution-stopped" },
           }),
@@ -375,6 +446,7 @@ export class InMemoryEngineeringTaskStore implements EngineeringTaskStore {
       }
       await this.#recordEvents(input.tenantId, events);
     }
+    await this.#persist();
     return next;
   }
 
@@ -399,6 +471,7 @@ export class InMemoryEngineeringTaskStore implements EngineeringTaskStore {
       changedBy: input.actor,
     });
     this.#executionByTenant.set(input.tenantId, execution);
+    await this.#persist();
     return { kind: "updated", execution };
   }
 
@@ -409,22 +482,108 @@ export class InMemoryEngineeringTaskStore implements EngineeringTaskStore {
     executionGeneration: number;
     now: Date;
   }): Promise<boolean> {
+    const key = taskKey(input.tenantId, input.taskId);
+    const task = this.#tasks.get(key);
+    if (task === undefined) return false;
+    const lease = this.#currentLease(task, input);
+    if (lease === undefined) return false;
+    // The orchestrator asks for a permit while it waits, so this doubles as its heartbeat.
+    const renewed = renewedLease(lease, input.now);
+    if (renewed !== lease) {
+      this.#tasks.set(key, { ...task, lease: renewed });
+      await this.#persistOrReport();
+    }
+    return true;
+  }
+
+  #currentLease(
+    task: StoredEngineeringTask,
+    input: {
+      readonly tenantId: string;
+      readonly leaseId: string;
+      readonly executionGeneration: number;
+      readonly now: Date;
+    },
+  ): ActiveLease | undefined {
     const execution = this.#executionState(input.tenantId);
-    const task = this.#tasks.get(taskKey(input.tenantId, input.taskId));
-    return (
-      execution.status === "running" &&
-      execution.generation === input.executionGeneration &&
-      task !== undefined &&
-      task.leaseId === input.leaseId &&
-      task.executionGeneration === input.executionGeneration &&
-      task.leaseExpiresAt !== undefined &&
-      task.leaseExpiresAt >= input.now.getTime()
+    if (
+      task.lease === null ||
+      !isSameLease(task.lease, input) ||
+      task.lease.expiresAt < input.now.getTime() ||
+      execution.status !== "running" ||
+      execution.generation !== input.executionGeneration
+    ) {
+      return undefined;
+    }
+    return task.lease;
+  }
+
+  #blockAbandonedTask(
+    key: string,
+    task: StoredEngineeringTask,
+    now: Date,
+  ): EngineeringEventSummary {
+    const detail = `The orchestrator lost this task ${task.leaseAttempts} times before it finished. Check the orchestrator log, then submit the task again.`;
+    const blocked = blockedTask(task, now);
+    this.#tasks.set(key, {
+      ...blocked,
+      operation: EngineeringOperationSummarySchema.parse({
+        ...blocked.operation,
+        evidence: [
+          ...blocked.operation.evidence,
+          {
+            requirementId: null,
+            check: "Orchestrator lease",
+            outcome: "blocked",
+            detail,
+            primaryAgentId: null,
+            attributionConfidence: null,
+          },
+        ].slice(-50),
+      }),
+    });
+    return engineeringEvent({
+      taskId: task.operation.id,
+      type: "WORKFLOW_BLOCKED",
+      occurredAt: now.toISOString(),
+      summary: detail,
+      payload: { reason: "lease-attempts-exhausted", attempts: task.leaseAttempts },
+    });
+  }
+
+  async #persist(): Promise<void> {
+    await this.options.persistence?.save(() => ({
+      executions: [...this.#executionByTenant].map(([tenantId, execution]) => ({
+        tenantId,
+        execution,
+      })),
+      tasks: [...this.#tasks.values()].map((task) => ({
+        ...task,
+        recentEventIds: [...task.recentEventIds],
+      })),
+    }));
+  }
+
+  /** A full disk must not cancel running work. Memory stays correct and the next save repeats it. */
+  async #persistOrReport(): Promise<void> {
+    try {
+      await this.#persist();
+    } catch (error: unknown) {
+      this.#report("The engineering task snapshot could not be saved", error);
+    }
+  }
+
+  #report(message: string, error: unknown): void {
+    this.options.onPersistenceError?.(
+      `${message}: ${error instanceof Error ? error.message : "unknown error"}`,
     );
   }
 
   async #recordEvents(tenantId: string, events: readonly EngineeringEventSummary[]): Promise<void> {
     this.#prependEvents(tenantId, events);
-    await this.journal?.append({ tenantId, events }).catch(() => undefined);
+    await this.journal?.append({ tenantId, events }).catch((error: unknown) => {
+      this.#report("Engineering events could not be written to the journal", error);
+    });
   }
 
   #prependEvents(tenantId: string, events: readonly EngineeringEventSummary[]): void {
@@ -438,6 +597,72 @@ export class InMemoryEngineeringTaskStore implements EngineeringTaskStore {
   #executionState(tenantId: string): EngineeringExecutionState {
     return this.#executionByTenant.get(tenantId) ?? defaultExecutionState;
   }
+}
+
+/**
+ * Opens the store on a directory, so tasks and their audit events both survive a restart.
+ * Fails while another process uses the directory: each would erase the other's tasks.
+ */
+export async function openFileEngineeringTaskStore(input: {
+  readonly directory: string;
+  readonly onWarning: (message: string) => void;
+}): Promise<EngineeringTaskStore> {
+  await lockDirectory(input);
+  const persistence = new FileEngineeringTaskSnapshot(
+    join(input.directory, "engineering-tasks.json"),
+  );
+  const { snapshot, warning } = await persistence.load();
+  if (warning !== undefined) input.onWarning(warning);
+  return new InMemoryEngineeringTaskStore(
+    new FileEngineeringEventJournal(join(input.directory, "engineering-events.jsonl")),
+    { persistence, restored: snapshot, onPersistenceError: input.onWarning },
+  );
+}
+
+async function lockDirectory(input: {
+  readonly directory: string;
+  readonly onWarning: (message: string) => void;
+}): Promise<void> {
+  try {
+    await mkdir(input.directory, { recursive: true });
+    await acquireProcessLock(join(input.directory, "engineering-tasks.lock"));
+  } catch (cause: unknown) {
+    // Where no lock can be written, no process can save tasks either.
+    if (!["EACCES", "EPERM", "EROFS"].includes(errorCode(cause) ?? "")) throw cause;
+    input.onWarning("The engineering task directory is read-only, so tasks will not survive a restart.");
+  }
+}
+
+function isSameLease(
+  lease: LeaseIdentity | null,
+  input: { readonly leaseId: string; readonly executionGeneration: number },
+): boolean {
+  return (
+    lease !== null &&
+    lease.id === input.leaseId &&
+    lease.executionGeneration === input.executionGeneration
+  );
+}
+
+function renewedLease(lease: ActiveLease, now: Date): ActiveLease {
+  const remaining = lease.expiresAt - now.getTime();
+  return remaining > lease.durationMs * RENEWAL_THRESHOLD
+    ? lease
+    : { ...lease, expiresAt: now.getTime() + lease.durationMs };
+}
+
+function blockedTask(task: StoredEngineeringTask, now: Date): StoredEngineeringTask {
+  return {
+    ...task,
+    operation: EngineeringOperationSummarySchema.parse({
+      ...task.operation,
+      status: "blocked",
+      updatedAt: now.toISOString(),
+      safety: { status: "blocked", findings: task.operation.safety.findings },
+      sandbox: { ...task.operation.sandbox, status: "blocked" },
+    }),
+    lease: null,
+  };
 }
 
 function deduplicateEvents(events: readonly EngineeringEventSummary[]): EngineeringEventSummary[] {

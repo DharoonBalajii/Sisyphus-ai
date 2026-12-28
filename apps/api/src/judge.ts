@@ -72,20 +72,52 @@ export type JudgeRequestClaim =
 
 type Fetcher = (input: RequestInfo | URL, init?: RequestInit) => Promise<Response>;
 
+// The Responses API returns message items. `output_text` at the top level is a shortcut
+// that only the official SDKs and some compatible gateways add.
 const OpenAiResponseSchema = z
   .object({
-    output_text: z.string().min(1),
+    status: z.string().optional(),
+    output_text: z.string().min(1).optional(),
+    output: z
+      .array(
+        z
+          .object({
+            type: z.string(),
+            content: z
+              .array(z.object({ type: z.string(), text: z.string().optional() }).passthrough())
+              .optional(),
+          })
+          .passthrough(),
+      )
+      .default([]),
   })
   .passthrough();
 
-const judgeResultJsonSchema = {
+function responseText(payload: z.infer<typeof OpenAiResponseSchema>): string {
+  if (payload.status !== undefined && payload.status !== "completed") {
+    throw new Error(`The judge response ended with status ${payload.status}.`);
+  }
+  const text = payload.output
+    .filter((item) => item.type === "message")
+    .flatMap((item) => item.content ?? [])
+    .filter((part) => part.type === "output_text")
+    .map((part) => part.text ?? "")
+    .join("");
+  const result = text.length > 0 ? text : payload.output_text;
+  if (result === undefined) throw new Error("The judge response contains no text output.");
+  return result;
+}
+
+const WrappedJudgeResultSchema = z.object({ result: JudgeResultSchema }).strict();
+
+const judgeResultVariants = {
   anyOf: [
     {
       type: "object",
       additionalProperties: false,
       required: ["kind", "score"],
       properties: {
-        kind: { type: "string", const: "pass" },
+        kind: { type: "string", enum: ["pass"] },
         score: { type: "number", minimum: 0, maximum: 1 },
       },
     },
@@ -94,7 +126,7 @@ const judgeResultJsonSchema = {
       additionalProperties: false,
       required: ["kind", "score", "findings"],
       properties: {
-        kind: { type: "string", const: "fail" },
+        kind: { type: "string", enum: ["fail"] },
         score: { type: "number", minimum: 0, maximum: 1 },
         findings: {
           type: "array",
@@ -118,11 +150,19 @@ const judgeResultJsonSchema = {
       additionalProperties: false,
       required: ["kind", "reason"],
       properties: {
-        kind: { type: "string", const: "inconclusive" },
+        kind: { type: "string", enum: ["inconclusive"] },
         reason: { type: "string", minLength: 1 },
       },
     },
   ],
+} satisfies Record<string, unknown>;
+
+// Strict structured outputs refuse a schema whose root is a union.
+const judgeResultJsonSchema = {
+  type: "object",
+  additionalProperties: false,
+  required: ["result"],
+  properties: { result: judgeResultVariants },
 } satisfies Record<string, unknown>;
 
 export class OpenAiResponsesJudgeProvider implements JudgeProvider {
@@ -167,8 +207,9 @@ export class OpenAiResponsesJudgeProvider implements JudgeProvider {
       throw new Error(`OpenAI Responses API returned HTTP ${response.status}.`);
     }
     const payload = OpenAiResponseSchema.parse(await response.json());
-    const result: unknown = JSON.parse(payload.output_text);
-    return JudgeResultSchema.parse(result);
+    const result: unknown = JSON.parse(responseText(payload));
+    const wrapped = WrappedJudgeResultSchema.safeParse(result);
+    return wrapped.success ? wrapped.data.result : JudgeResultSchema.parse(result);
   }
 }
 
@@ -265,7 +306,16 @@ export class JudgeBroker {
     policyVersionId: PolicyVersionId;
     redactedInput: string;
   }): Promise<JudgeResult> {
-    const configuration = await this.store.judgeProviderConfiguration(input.tenantId);
+    let configuration: { apiKey: string; model: string } | undefined;
+    try {
+      configuration = await this.store.judgeProviderConfiguration(input.tenantId);
+    } catch {
+      // For example a key that was encrypted before the server key changed.
+      return {
+        kind: "inconclusive",
+        reason: "The stored judge provider credential could not be read. Configure it again.",
+      };
+    }
     if (configuration === undefined) {
       return {
         kind: "inconclusive",

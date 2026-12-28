@@ -23,9 +23,11 @@ import {
   SkillRegistryDetailResponseSchema,
   SkillRegistryListResponseSchema,
   SkillRegistrySyncPreviewSchema,
+  SkillRegistrySyncRequestSchema,
   SkillRegistrySyncResponseSchema,
   ResolveSkillImprovementProposalSchema,
 } from "@sisyphus/ui/contracts";
+import { SelectedSkillSchema, SkillSelectionRequestSchema } from "@sisyphus/catalog";
 import Fastify, {
   type FastifyInstance,
   type FastifyReply,
@@ -39,10 +41,11 @@ import {
 } from "./engineering-store.js";
 import {
   FileSkillRegistry,
-  SelectedSkillSchema,
   SkillExecutionInputSchema,
-  SkillSelectionRequestSchema,
+  SkillSourceMovedError,
+  type SkillSourceFailure,
 } from "./skill-registry.js";
+import { CredentialVerificationUnavailableError } from "./supabase-auth.js";
 import { isReadyPostgresControlPlaneRepository } from "./database/postgres-repository.js";
 import {
   authenticated,
@@ -51,6 +54,7 @@ import {
   type AuthContext,
   type CredentialResolver,
 } from "./auth.js";
+import { roundDashboardRates } from "./projection.js";
 import {
   createInMemoryRepository,
   InactiveDeviceError,
@@ -72,6 +76,9 @@ import {
   type PolicyBundleSigner,
 } from "./policy-bundle.js";
 
+// The orchestrator renews the lease while it works, so this only bounds how long a lost
+// worker holds a task.
+const ENGINEERING_LEASE_DURATION_MS = 30 * 60_000;
 const SkillParamsSchema = z.object({ skillVersionId: z.string().min(1).max(240) }).strict();
 const JudgeRequestSchema = z
   .object({
@@ -129,7 +136,7 @@ const InternalEngineeringSkillExecutionSchema = z
 export interface CreateAppOptions {
   repository?: ControlPlaneRepository;
   externalCredentialResolver?: CredentialResolver;
-  logger?: boolean;
+  logger?: boolean | { readonly level: string; readonly stream: { write(line: string): void } };
   corsOrigins?: string[];
   judgeProvider?: JudgeProvider;
   judgeDeadlineMs?: number;
@@ -169,6 +176,41 @@ function validationFailure(
     error: "invalid_request",
     message,
   });
+}
+
+/** The cause can name local paths, so it goes to the log and not to the caller. */
+function reportedSourceFailures(
+  request: FastifyRequest,
+  failures: readonly SkillSourceFailure[],
+): { failedSources?: { source: string; message: string }[] } {
+  if (failures.length === 0) return {};
+  for (const { source, cause } of failures) {
+    request.log.warn({ err: cause, source, requestId: request.id }, "A skill source could not be used");
+  }
+  return { failedSources: failures.map(({ source, message }) => ({ source, message })) };
+}
+
+/** Maps the errors Fastify raises for a request it refuses to read. */
+function clientErrorResponse(
+  error: unknown,
+): { status: number; error: string; message: string } | undefined {
+  const status =
+    typeof error === "object" && error !== null && "statusCode" in error
+      ? error.statusCode
+      : undefined;
+  if (typeof status !== "number" || status < 400 || status > 499) return undefined;
+  switch (status) {
+    case 413:
+      return { status, error: "payload_too_large", message: "The request body is too large." };
+    case 415:
+      return {
+        status,
+        error: "unsupported_media_type",
+        message: "The request content type is not supported.",
+      };
+    default:
+      return { status, error: "invalid_request", message: "The request could not be read." };
+  }
 }
 
 function requireOrchestratorCredential(input: {
@@ -234,7 +276,7 @@ async function tenantDashboard(input: {
     return undefined;
   }
   return DashboardSnapshotSchema.parse({
-    ...snapshot,
+    ...roundDashboardRates(snapshot),
     engineering: await input.engineeringTaskStore.dashboard({
       tenantId: auth.tenantId,
       canManageExecution: auth.kind === "user" && auth.role === "admin",
@@ -484,9 +526,10 @@ export async function createApp(options: CreateAppOptions = {}): Promise<Fastify
       tenantId: body.data.tenantId,
       leaseId,
       now: clock(),
-      leaseDurationMs: 30 * 60_000,
+      leaseDurationMs: ENGINEERING_LEASE_DURATION_MS,
     });
-    return reply.send({ task });
+    // JSON drops undefined, and the orchestrator requires an explicit null when idle.
+    return reply.send({ task: task ?? null });
   });
 
   app.post(
@@ -505,7 +548,12 @@ export async function createApp(options: CreateAppOptions = {}): Promise<Fastify
         (request.params as { taskId?: unknown }).taskId,
       );
       const body = InternalEngineeringTaskUpdateSchema.safeParse(request.body);
-      if (!taskId.success || !body.success || body.data.operation.id !== taskId.data) {
+      if (
+        !taskId.success ||
+        !body.success ||
+        body.data.operation.id !== taskId.data ||
+        body.data.events.some((event) => event.taskId !== taskId.data)
+      ) {
         validationFailure(request, reply, "The engineering task update is invalid.");
         return;
       }
@@ -600,7 +648,7 @@ export async function createApp(options: CreateAppOptions = {}): Promise<Fastify
       validationFailure(request, reply, "The skill execution record is invalid.");
       return;
     }
-    await skillRegistry.recordExecution(body.data.execution);
+    await skillRegistry.recordExecution(body.data.execution, body.data.tenantId);
     return reply.send({ recorded: true });
   });
 
@@ -639,7 +687,7 @@ export async function createApp(options: CreateAppOptions = {}): Promise<Fastify
       validationFailure(request, reply, "The skill identifier is invalid.");
       return;
     }
-    const skill = await skillRegistry.detail(params.data.skillId);
+    const skill = await skillRegistry.detail(params.data.skillId, auth.tenantId);
     if (skill === undefined) {
       sendApiError({ request, reply, status: 404, error: "skill_not_found", message: "The requested skill is not in the registry." });
       return;
@@ -654,7 +702,23 @@ export async function createApp(options: CreateAppOptions = {}): Promise<Fastify
       sendApiError({ request, reply, status: 403, error: "forbidden", message: "Only administrators can synchronize the skill registry." });
       return;
     }
-    return reply.send(SkillRegistrySyncResponseSchema.parse(await skillRegistry.sync()));
+    const body = SkillRegistrySyncRequestSchema.safeParse(request.body ?? {});
+    if (!body.success) {
+      validationFailure(request, reply, "The reviewed skill revision is invalid.");
+      return;
+    }
+    try {
+      const { failedSources, ...result } = await skillRegistry.sync(body.data);
+      return reply.send(
+        SkillRegistrySyncResponseSchema.parse({
+          ...result,
+          ...reportedSourceFailures(request, failedSources),
+        }),
+      );
+    } catch (error: unknown) {
+      if (!(error instanceof SkillSourceMovedError)) throw error;
+      sendApiError({ request, reply, status: 409, error: "skill_source_moved", message: error.message });
+    }
   });
 
   app.post("/v1/skill-registry/sync/preview", async (request, reply) => {
@@ -670,7 +734,13 @@ export async function createApp(options: CreateAppOptions = {}): Promise<Fastify
       });
       return;
     }
-    return reply.send(SkillRegistrySyncPreviewSchema.parse(await skillRegistry.previewSync()));
+    const { failedSources, ...preview } = await skillRegistry.previewSync();
+    return reply.send(
+      SkillRegistrySyncPreviewSchema.parse({
+        ...preview,
+        ...reportedSourceFailures(request, failedSources),
+      }),
+    );
   });
 
   app.post("/v1/skill-registry/custom", async (request, reply) => {
@@ -687,11 +757,31 @@ export async function createApp(options: CreateAppOptions = {}): Promise<Fastify
     }
     try {
       const created = await skillRegistry.createCustom(body.data);
-      const skill = await skillRegistry.detail(created.id);
+      const skill = await skillRegistry.detail(created.id, auth.tenantId);
       if (skill === undefined) throw new Error("The saved custom skill could not be read back.");
       return reply.send(SkillRegistryDetailResponseSchema.parse({ skill }));
     } catch (error: unknown) {
       sendApiError({ request, reply, status: 409, error: "skill_create_conflict", message: error instanceof Error ? error.message : "The custom skill could not be created." });
+    }
+  });
+
+  app.post("/v1/skill-registry/:skillId/activate", async (request, reply) => {
+    const auth = requireAuthentication(request, reply);
+    if (auth === undefined) return;
+    if (auth.kind !== "user" || auth.role !== "admin") {
+      sendApiError({ request, reply, status: 403, error: "forbidden", message: "Only administrators can activate custom skills." });
+      return;
+    }
+    const params = z.object({ skillId: z.string().regex(/^[a-z0-9-]+$/u) }).strict().safeParse(request.params);
+    if (!params.success) {
+      validationFailure(request, reply, "The skill identifier is invalid.");
+      return;
+    }
+    try {
+      const skill = await skillRegistry.activateCustom(params.data.skillId, auth.tenantId);
+      return reply.send(SkillRegistryDetailResponseSchema.parse({ skill }));
+    } catch (error: unknown) {
+      sendApiError({ request, reply, status: 409, error: "skill_activation_conflict", message: error instanceof Error ? error.message : "The custom skill could not be activated." });
     }
   });
 
@@ -722,6 +812,7 @@ export async function createApp(options: CreateAppOptions = {}): Promise<Fastify
         skillId: params.data.skillId,
         proposalId: params.data.proposalId,
         action: body.data.action,
+        tenantId: auth.tenantId,
       });
       return reply.send(SkillRegistryDetailResponseSchema.parse({ skill }));
     } catch (error: unknown) {
@@ -1032,7 +1123,25 @@ export async function createApp(options: CreateAppOptions = {}): Promise<Fastify
   });
 
   app.setErrorHandler((error, request, reply) => {
-    request.log.error({ error, requestId: request.id }, "Unhandled API error");
+    const clientError = clientErrorResponse(error);
+    if (clientError !== undefined) {
+      sendApiError({ request, reply, ...clientError });
+      return;
+    }
+    // The logger only serializes errors under `err`. Database errors carry query
+    // parameters in their wrapper, so the underlying cause is logged instead.
+    const cause = error instanceof Error && error.cause instanceof Error ? error.cause : error;
+    request.log.error({ err: cause, requestId: request.id }, "Unhandled API error");
+    if (error instanceof CredentialVerificationUnavailableError) {
+      sendApiError({
+        request,
+        reply,
+        status: 503,
+        error: "authentication_unavailable",
+        message: "Sign-in could not be verified right now. Try again shortly.",
+      });
+      return;
+    }
     sendApiError({
       request,
       reply,

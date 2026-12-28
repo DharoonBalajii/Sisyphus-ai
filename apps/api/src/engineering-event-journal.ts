@@ -1,10 +1,11 @@
-import { appendFile, mkdir, readFile, writeFile } from "node:fs/promises";
+import { appendFile, mkdir, open, readFile } from "node:fs/promises";
 import { dirname } from "node:path";
 import { z } from "zod";
 import {
   EngineeringEventSummarySchema,
   type EngineeringEventSummary,
 } from "@sisyphus/ui/contracts";
+import { isMissingFile, writeFileAtomically } from "./atomic-file.js";
 
 const JournalEntrySchema = z
   .object({
@@ -30,6 +31,7 @@ export interface EngineeringEventJournal {
 
 export class FileEngineeringEventJournal implements EngineeringEventJournal {
   #tail: Promise<void> = Promise.resolve();
+  #endsWithCompleteLine = false;
 
   public constructor(private readonly filePath: string) {}
 
@@ -44,7 +46,13 @@ export class FileEngineeringEventJournal implements EngineeringEventJournal {
     const body = `${entries.map((entry) => JSON.stringify(entry)).join("\n")}\n`;
     const job = this.#tail.then(async () => {
       await mkdir(dirname(this.filePath), { recursive: true });
-      await appendFile(this.filePath, body, "utf8");
+      // A crash can leave half a line behind. Starting a new line keeps that fragment from
+      // swallowing the next event as well.
+      const separator =
+        this.#endsWithCompleteLine || (await endsWithLineBreak(this.filePath)) ? "" : "\n";
+      this.#endsWithCompleteLine = false;
+      await appendFile(this.filePath, `${separator}${body}`, "utf8");
+      this.#endsWithCompleteLine = true;
     });
     this.#tail = job.then(
       () => undefined,
@@ -97,11 +105,11 @@ export class FileEngineeringEventJournal implements EngineeringEventJournal {
           return [];
         });
       await mkdir(dirname(this.filePath), { recursive: true });
-      await writeFile(
+      await writeFileAtomically(
         this.filePath,
         remainingLines.length === 0 ? "" : `${remainingLines.join("\n")}\n`,
-        "utf8",
       );
+      this.#endsWithCompleteLine = true;
     });
     this.#tail = job.then(
       () => undefined,
@@ -120,6 +128,19 @@ function parseJsonLine(value: string): unknown {
   }
 }
 
-function isMissingFile(error: unknown): boolean {
-  return typeof error === "object" && error !== null && "code" in error && error.code === "ENOENT";
+async function endsWithLineBreak(path: string): Promise<boolean> {
+  const handle = await open(path, "r").catch((error: unknown) => {
+    if (isMissingFile(error)) return undefined;
+    throw error;
+  });
+  if (handle === undefined) return true;
+  try {
+    const { size } = await handle.stat();
+    if (size === 0) return true;
+    const last = Buffer.alloc(1);
+    await handle.read(last, 0, 1, size - 1);
+    return last.toString("latin1") === "\n";
+  } finally {
+    await handle.close();
+  }
 }

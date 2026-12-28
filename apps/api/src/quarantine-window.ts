@@ -94,6 +94,18 @@ function latestWindowReset(input: {
     );
 }
 
+/** An event cannot have happened after the server already received it. */
+function latestPossibleTime(
+  outcome: Pick<EligibleCloudSkillOutcome, "eventId" | "occurredAt">,
+  acceptedAtByEventId: ReadonlyMap<string, string> | undefined,
+): number {
+  const occurredAt = Date.parse(outcome.occurredAt);
+  const acceptedAt = acceptedAtByEventId?.get(outcome.eventId);
+  return acceptedAt === undefined
+    ? occurredAt
+    : Math.min(occurredAt, Date.parse(acceptedAt));
+}
+
 function compareChronology(
   left: Pick<EligibleCloudSkillOutcome, "eventId" | "occurredAt">,
   right: Pick<EligibleCloudSkillOutcome, "eventId" | "occurredAt">,
@@ -157,6 +169,8 @@ export function evaluateCloudQuarantineWindow(input: {
   readonly records: readonly CloudSupervisionEnvelope[];
   readonly transitions: readonly SkillDispositionTransition[];
   readonly skillVersionId: SkillVersionId;
+  /** When the server received each event. Device clocks can run ahead of a restoration. */
+  readonly acceptedAtByEventId?: ReadonlyMap<string, string>;
 }): CloudQuarantineWindowResult {
   const reset = latestWindowReset(input);
   const resetTime = reset === undefined ? null : Date.parse(reset.occurredAt);
@@ -170,7 +184,8 @@ export function evaluateCloudQuarantineWindow(input: {
     .filter(
       (outcome) =>
         outcome.skillVersionId === input.skillVersionId &&
-        (resetTime === null || Date.parse(outcome.occurredAt) > resetTime),
+        (resetTime === null ||
+          latestPossibleTime(outcome, input.acceptedAtByEventId) > resetTime),
     )
     .sort(compareChronology)
     .slice(-WINDOW_SIZE);

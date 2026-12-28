@@ -1,10 +1,16 @@
 import { spawn } from "node:child_process";
-import { readFile, writeFile } from "node:fs/promises";
+import { readFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 
 const maximumOutput = 24_000;
 const workspace = resolve(process.env.CODEBUILD_SRC_DIR ?? process.cwd());
-const resultPath = "/tmp/sisyphus-sandbox-result.json";
+// The orchestrator waits 20 minutes for the whole build, including the time CodeBuild needs
+// to provision it. The runner stops earlier so that it can still report what happened.
+const commandTimeoutMs = positiveSeconds("SISYPHUS_COMMAND_TIMEOUT_SECONDS", 8 * 60);
+const deadline = Date.now() + positiveSeconds("SISYPHUS_RUN_BUDGET_SECONDS", 15 * 60);
+const uploadTimeoutMs = 60_000;
+const exitGraceMs = 1_000;
 
 const result = {
   version: 1,
@@ -29,7 +35,7 @@ try {
     recordSkipped("development-server", "No dev script was declared.");
     recordSkipped("health-check", "No dev script was declared.");
   } else {
-    const server = await startDevelopmentServer(packageManager);
+    const server = startDevelopmentServer(packageManager, scripts.dev);
     try {
       const port = await waitForHealthyPort(server);
       result.detectedPort = port;
@@ -51,7 +57,7 @@ try {
         stderr: clip(error instanceof Error ? error.message : "Development server health check failed."),
       });
     } finally {
-      await stopProcess(server.child);
+      await stopDevelopmentServer(server);
     }
   }
 
@@ -82,7 +88,7 @@ try {
   if (scripts.lint === undefined && scripts.typecheck === undefined) {
     recordSkipped("static-check", "No lint or typecheck script was declared.");
   }
-  await recordCommand("dependency-security", packageManager, auditArguments(packageManager));
+  await recordDependencyAudit(packageManager);
   result.passed = result.checks.every((check) => check.status !== "failed");
 } catch (error) {
   result.checks.push({
@@ -95,9 +101,9 @@ try {
   });
 }
 
-await writeFile(resultPath, JSON.stringify(result), "utf8");
-await uploadResult();
-process.exitCode = result.passed ? 0 : 1;
+const uploaded = await uploadResult();
+// A process that generated code left behind must not keep the build running.
+process.exit(result.passed && uploaded ? 0 : 1);
 
 async function detectPackageManager() {
   try {
@@ -120,9 +126,40 @@ function auditArguments(packageManager) {
     : ["audit", "--omit=dev", "--audit-level=high"];
 }
 
+/**
+ * An unreachable advisory service says nothing about the dependencies, so the check counts as
+ * skipped. A project that chooses its own registry could cause that itself and gets no such pass.
+ */
+async function recordDependencyAudit(packageManager) {
+  await recordCommand("dependency-security", packageManager, auditArguments(packageManager));
+  const check = result.checks.at(-1);
+  if (check.status !== "failed" || !isUnansweredAudit(`${check.stdout}\n${check.stderr}`)) return;
+  if (await configuresRegistry()) return;
+  check.status = "skipped";
+  check.stdout = "The advisory service could not be reached, so the dependencies were not checked.";
+}
+
+function isUnansweredAudit(output) {
+  if (/\bvulnerabilit(?:y|ies)\b|\bseverity\b/iu.test(output)) return false;
+  return /audit endpoint returned an error|ERR_PNPM_AUDIT_BAD_RESPONSE|request to \S+\/security\/\S+ failed/iu.test(output);
+}
+
+async function configuresRegistry() {
+  const files = await Promise.all(
+    [".npmrc", "pnpm-workspace.yaml"].map((name) => readFile(join(workspace, name), "utf8").catch((error) => {
+      if (error.code === "ENOENT") return "";
+      throw error;
+    })),
+  );
+  return files.some((content) => /registr|proxy|offline/iu.test(content));
+}
+
 async function recordCommand(name, command, args) {
   const startedAt = Date.now();
-  const outcome = await run(command, args, { cwd: workspace });
+  const timeoutMs = Math.min(commandTimeoutMs, deadline - startedAt);
+  const outcome = timeoutMs > 0
+    ? await run(command, args, { cwd: workspace, env: safeEnvironment(), timeoutMs })
+    : { exitCode: null, stdout: "", stderr: "Not started because the time budget of the sandbox run is used up." };
   result.checks.push({
     name,
     status: outcome.exitCode === 0 ? "passed" : "failed",
@@ -144,8 +181,11 @@ function recordSkipped(name, detail) {
   });
 }
 
-async function startDevelopmentServer(packageManager) {
-  const child = spawn(packageManager, ["run", "dev", "--", "--host", "127.0.0.1"], {
+function startDevelopmentServer(packageManager, script) {
+  const hostOption = /\bnext\b/u.test(script) ? "--hostname" : "--host";
+  // npm needs the separator. pnpm would hand it to the script as an argument.
+  const separator = packageManager === "npm" ? ["--"] : [];
+  const child = spawn(packageManager, ["run", "dev", ...separator, hostOption, "127.0.0.1"], {
     cwd: workspace,
     detached: process.platform !== "win32",
     env: safeEnvironment(),
@@ -153,74 +193,121 @@ async function startDevelopmentServer(packageManager) {
     stdio: ["ignore", "pipe", "pipe"],
   });
   let output = "";
-  child.stdout.on("data", (chunk) => { output = clip(`${output}${chunk}`); });
-  child.stderr.on("data", (chunk) => { output = clip(`${output}${chunk}`); });
-  return { child, output: () => output };
+  let stopped;
+  collect(child.stdout, (chunk) => { output = clip(`${output}${chunk}`); });
+  collect(child.stderr, (chunk) => { output = clip(`${output}${chunk}`); });
+  child.once("error", (error) => { stopped = `The development server could not be started: ${error.message}`; });
+  child.once("exit", (exitCode, signal) => {
+    stopped ??= `The development server stopped with ${signal ?? `exit code ${exitCode}`}.`;
+  });
+  return { child, output: () => output, stopped: () => stopped };
 }
 
 async function waitForHealthyPort(server) {
-  const deadline = Date.now() + 30_000;
-  const checked = new Set();
-  while (Date.now() < deadline) {
+  const healthDeadline = Math.min(Date.now() + 30_000, deadline);
+  while (Date.now() < healthDeadline) {
     const ports = [...server.output().matchAll(/(?:localhost|127\.0\.0\.1|0\.0\.0\.0|\[::1\])(?::|\s)(\d{2,5})/gu)]
       .map((match) => Number(match[1]))
       .filter((port) => Number.isInteger(port) && port > 0 && port < 65_536);
-    for (const port of ports) {
-      if (checked.has(port)) continue;
-      checked.add(port);
+    for (const port of new Set(ports)) {
       try {
         const response = await fetch(`http://127.0.0.1:${port}/`, { signal: AbortSignal.timeout(2_000) });
         if (response.status >= 200 && response.status < 500) return port;
       } catch {
-        checked.delete(port);
+        // The server may still be starting, so the port is tried again.
       }
     }
-    await new Promise((resolvePromise) => setTimeout(resolvePromise, 500));
+    if (server.stopped() !== undefined) throw new Error(server.stopped());
+    await delay(500);
   }
   throw new Error("The development server did not expose a healthy detected port within 30 seconds.");
 }
 
-async function stopProcess(child) {
-  if (child.exitCode !== null || child.killed) return;
-  if (process.platform !== "win32" && child.pid !== undefined) {
-    try {
-      process.kill(-child.pid, "SIGTERM");
-    } catch {
-      child.kill("SIGTERM");
-    }
-  } else {
-    child.kill("SIGTERM");
-  }
-  await new Promise((resolvePromise) => setTimeout(resolvePromise, 1_000));
-  if (child.exitCode === null && !child.killed) child.kill("SIGKILL");
+async function stopDevelopmentServer(server) {
+  signalGroup(server.child, "SIGTERM");
+  const forceAt = Date.now() + exitGraceMs;
+  while (server.stopped() === undefined && Date.now() < forceAt) await delay(50);
+  signalGroup(server.child, "SIGKILL");
+  server.child.stdout.destroy();
+  server.child.stderr.destroy();
 }
 
-function run(command, args, options) {
+/** Every command leads its own process group, so this also reaches what the command started. */
+function signalGroup(child, signal) {
+  if (child.pid === undefined) return;
+  try {
+    if (process.platform === "win32") child.kill(signal);
+    else process.kill(-child.pid, signal);
+  } catch {
+    // The whole group has already ended.
+  }
+}
+
+function collect(stream, onText) {
+  stream.setEncoding("utf8");
+  stream.on("data", onText);
+}
+
+function run(command, args, { cwd, env, timeoutMs, input }) {
   return new Promise((resolvePromise) => {
     const child = spawn(command, args, {
-      ...options,
-      env: safeEnvironment(),
+      cwd,
+      env,
+      detached: process.platform !== "win32",
       shell: false,
-      stdio: ["ignore", "pipe", "pipe"],
+      stdio: [input === undefined ? "ignore" : "pipe", "pipe", "pipe"],
     });
     let stdout = "";
     let stderr = "";
-    child.stdout.on("data", (chunk) => { stdout = clip(`${stdout}${chunk}`); });
-    child.stderr.on("data", (chunk) => { stderr = clip(`${stderr}${chunk}`); });
-    child.once("error", (error) => resolvePromise({ exitCode: null, stdout, stderr: error.message }));
-    child.once("close", (exitCode) => resolvePromise({ exitCode, stdout, stderr }));
+    let settled = false;
+    const finish = (exitCode, detail = "") => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      // Processes left in the background would hold the output open or change later checks.
+      signalGroup(child, "SIGKILL");
+      child.stdout.destroy();
+      child.stderr.destroy();
+      resolvePromise({ exitCode, stdout, stderr: detail.length === 0 ? stderr : `${stderr}\n${detail}`.trim() });
+    };
+    const timer = setTimeout(() => {
+      finish(null, `Stopped after ${Math.round(timeoutMs / 1_000)} seconds because the command did not finish.`);
+    }, timeoutMs);
+    collect(child.stdout, (chunk) => { stdout = clip(`${stdout}${chunk}`); });
+    collect(child.stderr, (chunk) => { stderr = clip(`${stderr}${chunk}`); });
+    child.once("error", (error) => finish(null, error.message));
+    child.once("close", (exitCode) => finish(exitCode));
+    child.once("exit", (exitCode) => setTimeout(() => finish(exitCode), exitGraceMs));
+    if (input !== undefined) {
+      child.stdin.on("error", () => undefined);
+      child.stdin.end(input);
+    }
   });
 }
 
 async function uploadResult() {
   const bucket = requiredEnvironment("SISYPHUS_RESULT_BUCKET");
   const key = requiredEnvironment("SISYPHUS_RESULT_KEY");
-  const target = `s3://${bucket}/${key}`;
-  const outcome = await run("aws", ["s3", "cp", resultPath, target, "--only-show-errors"], { cwd: workspace });
-  if (outcome.exitCode !== 0) {
-    process.stderr.write(`Sisyphus result upload failed: ${clip(outcome.stderr)}\n`);
-    process.exitCode = 1;
-  }
+  // The result goes through a pipe, because generated code could replace a file. Only this
+  // trusted command receives the AWS identity of the build.
+  const outcome = await run("aws", ["s3", "cp", "-", `s3://${bucket}/${key}`, "--only-show-errors"], {
+    cwd: tmpdir(),
+    env: process.env,
+    timeoutMs: uploadTimeoutMs,
+    input: JSON.stringify(result),
+  });
+  if (outcome.exitCode === 0) return true;
+  process.stderr.write(`Sisyphus result upload failed: ${clip(outcome.stderr)}\n`);
+  return false;
+}
+
+function delay(milliseconds) {
+  return new Promise((resolvePromise) => setTimeout(resolvePromise, milliseconds));
+}
+
+function positiveSeconds(name, fallback) {
+  const seconds = Number(process.env[name]);
+  return (Number.isFinite(seconds) && seconds > 0 ? seconds : fallback) * 1_000;
 }
 
 function requiredEnvironment(name) {

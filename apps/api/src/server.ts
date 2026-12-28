@@ -1,8 +1,7 @@
 import { createApp } from "./app.js";
 import { homedir } from "node:os";
 import { resolve } from "node:path";
-import { FileEngineeringEventJournal } from "./engineering-event-journal.js";
-import { InMemoryEngineeringTaskStore } from "./engineering-store.js";
+import { openFileEngineeringTaskStore } from "./engineering-store.js";
 import { Ed25519PolicyBundleSigner } from "./policy-bundle.js";
 import { AesGcmSecretCipher } from "./secret-cipher.js";
 import {
@@ -41,6 +40,11 @@ const externalCredentialResolver =
       })
     : undefined;
 
+const engineeringTaskStore = await openFileEngineeringTaskStore({
+  directory: resolve(homedir(), "Desktop", "Sisyphus Executions", "logs"),
+  onWarning: (message) => process.stderr.write(`Sisyphus control plane: ${message}\n`),
+});
+
 const app = await createApp({
   logger: environment.nodeEnvironment !== "test",
   corsOrigins: [environment.webOrigin],
@@ -49,15 +53,18 @@ const app = await createApp({
     ? {}
     : { externalCredentialResolver }),
   policyBundleSigner,
-  engineeringTaskStore: new InMemoryEngineeringTaskStore(
-    new FileEngineeringEventJournal(
-      resolve(homedir(), "Desktop", "Sisyphus Executions", "logs", "engineering-events.jsonl"),
-    ),
-  ),
+  engineeringTaskStore,
   ...(environment.orchestratorToken === undefined
     ? {}
     : { orchestratorToken: environment.orchestratorToken }),
 });
+
+// Closing first lets running requests finish and releases the lock on the task directory.
+for (const signal of ["SIGINT", "SIGTERM"] as const) {
+  process.once(signal, () => {
+    void app.close().finally(() => process.exit(0));
+  });
+}
 
 await app.listen({
   host: environment.host,
