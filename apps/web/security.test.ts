@@ -43,4 +43,11 @@ describe("hosted dashboard authentication boundary", () => {
     expect(applicationSource).not.toContain("createHttpDataClient");
     expect(applicationSource).not.toMatch(/from\s+["']@sisyphus\/ui["']/u);
   });
+
+  it("keeps the development server, which accepts admin/admin, off the network", async () => {
+    const manifest: unknown = JSON.parse(
+      await readFile(new URL("./package.json", import.meta.url), "utf8"),
+    );
+    expect(manifest).toMatchObject({ scripts: { dev: "next dev --hostname localhost" } });
+  });
 });

@@ -2,12 +2,19 @@ import { CreateCustomSkillSchema, SkillRegistryDetailResponseSchema } from "@sis
 import type { NextRequest } from "next/server";
 
 import { requestControlPlane } from "../../../../lib/control-plane";
-import { readBoundedRequestBody, requestMediaType } from "../../../../lib/request-body";
+import {
+  maximumJsonBytes,
+  readBoundedRequestBody,
+  requestMediaType,
+} from "../../../../lib/request-body";
 import { authenticatedMutation } from "../../../../lib/hosted-session";
 import { apiFailure, controlPlaneResponse } from "../../../../lib/route-response";
 
 export const dynamic = "force-dynamic";
 export const runtime = "nodejs";
+
+// The combined length that CreateCustomSkillSchema accepts, rounded up.
+const maximumSkillCharacters = 40_000;
 
 export async function POST(request: NextRequest) {
   const authentication = await authenticatedMutation(request);
@@ -23,7 +30,10 @@ export async function POST(request: NextRequest) {
   if (requestMediaType(request.headers) !== "application/json") {
     return apiFailure({ status: 400, error: "invalid_skill", message: "The custom skill request must use JSON." });
   }
-  const encodedBody = await readBoundedRequestBody({ request, maximumBytes: 32_768 });
+  const encodedBody = await readBoundedRequestBody({
+    request,
+    maximumBytes: maximumJsonBytes(maximumSkillCharacters),
+  });
   let rawBody: unknown;
   try {
     rawBody = encodedBody === undefined ? undefined : JSON.parse(encodedBody);

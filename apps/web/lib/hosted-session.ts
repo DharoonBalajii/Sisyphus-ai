@@ -1,5 +1,6 @@
 import "server-only";
 
+import { isAuthRetryableFetchError } from "@supabase/supabase-js";
 import { cookies } from "next/headers";
 import type { NextRequest } from "next/server";
 import { SupabaseAccessTokenSchema } from "./auth-input";
@@ -11,12 +12,14 @@ import {
 } from "./development-admin";
 import {
   csrfTokenForAccessToken,
+  csrfTokenForSession,
   requestPassesMutationGuards,
 } from "./hosted-auth";
 import {
   loadHostedConfiguration,
   type HostedConfiguration,
 } from "./hosted-config";
+import type { SupabaseBrowserSettings } from "./supabase/browser";
 import { createSupabaseServerClient } from "./supabase/server";
 
 type ConfiguredHostedMode = Extract<HostedConfiguration, { kind: "configured" }>;
@@ -26,14 +29,22 @@ export type HostedPageState =
   | {
       readonly kind: "login";
       readonly developmentAdminEnabled: boolean;
+      readonly supabase: SupabaseBrowserSettings;
     }
   | { readonly kind: "misconfigured" }
+  | { readonly kind: "unavailable" }
   | {
       readonly kind: "authenticated";
       readonly accountLabel: string | undefined;
       readonly csrfToken: string;
       readonly sessionKind: "development-admin" | "supabase";
+      readonly supabase: SupabaseBrowserSettings;
     };
+
+export type HostedSupabaseAccess =
+  | { readonly kind: "configured"; readonly supabase: SupabaseBrowserSettings }
+  | { readonly kind: "misconfigured" }
+  | { readonly kind: "setup" };
 
 export type HostedRequestAuthentication =
   | {
@@ -48,37 +59,48 @@ export type HostedRequestAuthentication =
   | { readonly kind: "unauthorized" }
   | { readonly kind: "forbidden" };
 
+type SupabaseSession =
+  | { readonly kind: "absent" }
+  | { readonly kind: "unavailable" }
+  | {
+      readonly kind: "verified";
+      readonly accessToken: string;
+      readonly csrfToken: string;
+      readonly email: string | undefined;
+      readonly subjectId: string;
+    };
+
 async function verifiedSupabaseSession(
   configuration: ConfiguredHostedMode,
-): Promise<
-  | {
-      readonly accessToken: string;
-      readonly subjectId: string;
-      readonly email: string | undefined;
-    }
-  | undefined
-> {
+): Promise<SupabaseSession> {
   const supabase = await createSupabaseServerClient(configuration);
   const claimsResult = await supabase.auth.getClaims();
   if (claimsResult.data === null || claimsResult.error !== null) {
-    return undefined;
+    // An outage does not end the session, so it must not look like a sign-out.
+    return isAuthRetryableFetchError(claimsResult.error)
+      ? { kind: "unavailable" }
+      : { kind: "absent" };
   }
-  const subjectId = claimsResult.data.claims.sub;
+  const { email, session_id: sessionId, sub: subjectId } = claimsResult.data.claims;
   if (typeof subjectId !== "string" || subjectId.length === 0) {
-    return undefined;
+    return { kind: "absent" };
   }
   const sessionResult = await supabase.auth.getSession();
   const accessToken = SupabaseAccessTokenSchema.safeParse(
     sessionResult.data.session?.access_token,
   );
   if (!accessToken.success) {
-    return undefined;
+    return { kind: "absent" };
   }
-  const email = claimsResult.data.claims.email;
   return {
+    kind: "verified",
     accessToken: accessToken.data,
-    subjectId,
+    csrfToken:
+      typeof sessionId === "string" && sessionId.length > 0
+        ? csrfTokenForSession({ sessionId, subjectId })
+        : csrfTokenForAccessToken(accessToken.data),
     email: typeof email === "string" ? email : undefined,
+    subjectId,
   };
 }
 
@@ -129,11 +151,26 @@ function configuredMode():
     : { kind: "configured", value: configuration };
 }
 
+function browserSettings(configuration: ConfiguredHostedMode): SupabaseBrowserSettings {
+  return {
+    projectUrl: configuration.supabaseUrl,
+    publishableKey: configuration.supabasePublishableKey,
+  };
+}
+
+export function hostedSupabaseAccess(): HostedSupabaseAccess {
+  const mode = configuredMode();
+  return mode.kind === "configured"
+    ? { kind: "configured", supabase: browserSettings(mode.value) }
+    : mode;
+}
+
 export async function hostedPageState(): Promise<HostedPageState> {
   const mode = configuredMode();
   if (mode.kind !== "configured") {
     return mode;
   }
+  const supabase = browserSettings(mode.value);
   const developmentSession = await verifiedDevelopmentAdminSession(mode.value);
   if (developmentSession !== undefined) {
     return {
@@ -141,21 +178,23 @@ export async function hostedPageState(): Promise<HostedPageState> {
       accountLabel: "admin · Local testing",
       csrfToken: developmentSession.csrfToken,
       sessionKind: "development-admin",
+      supabase,
     };
   }
+  const developmentAdminEnabled = mode.value.developmentAdmin.kind === "enabled";
   const session = await verifiedSupabaseSession(mode.value);
-  if (session === undefined) {
-    return {
-      kind: "login",
-      developmentAdminEnabled:
-        mode.value.developmentAdmin.kind === "enabled",
-    };
+  if (session.kind === "unavailable" && !developmentAdminEnabled) {
+    return { kind: "unavailable" };
+  }
+  if (session.kind !== "verified") {
+    return { kind: "login", developmentAdminEnabled, supabase };
   }
   return {
     kind: "authenticated",
     accountLabel: session.email,
-    csrfToken: csrfTokenForAccessToken(session.accessToken),
+    csrfToken: session.csrfToken,
     sessionKind: "supabase",
+    supabase,
   };
 }
 
@@ -182,14 +221,14 @@ export async function authenticateHostedRequest(): Promise<HostedRequestAuthenti
     };
   }
   const session = await verifiedSupabaseSession(mode.value);
-  if (session === undefined) {
-    return { kind: "unauthorized" };
+  if (session.kind !== "verified") {
+    return { kind: session.kind === "absent" ? "unauthorized" : "unavailable" };
   }
   return {
     kind: "authenticated",
     configuration: mode.value,
     credential: { kind: "supabase", token: session.accessToken },
-    csrfToken: csrfTokenForAccessToken(session.accessToken),
+    csrfToken: session.csrfToken,
     sessionKind: "supabase",
     subjectId: session.subjectId,
   };

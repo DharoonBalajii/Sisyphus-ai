@@ -1,7 +1,8 @@
-import type { ReactNode } from "react";
+import { AccessPanel, ConnectionGuidance } from "./AccessPanel";
 import { AuthPanel } from "./AuthPanel";
 import { HostedDashboard } from "./HostedDashboard";
 import { hostedPageState } from "../lib/hosted-session";
+import type { SupabaseBrowserSettings } from "../lib/supabase/browser";
 
 export const dynamic = "force-dynamic";
 
@@ -16,11 +17,13 @@ export default async function DashboardPage({ searchParams }: DashboardPageProps
   const [state, query] = await Promise.all([hostedPageState(), searchParams]);
   switch (state.kind) {
     case "setup":
+    case "misconfigured":
+      return <ConnectionGuidance kind={state.kind} />;
+    case "unavailable":
       return (
-        <AccessPanel title="Connect the live control plane">
-          Set the API URL, public origin, Supabase project URL, and publishable
-          key. Sisyphus does not load sample records when authentication or the
-          backend is disconnected.
+        <AccessPanel title="Authentication is temporarily unavailable">
+          Sisyphus could not verify your session. You are still signed in. Reload
+          this page in a moment.
         </AccessPanel>
       );
     case "authenticated":
@@ -32,6 +35,7 @@ export default async function DashboardPage({ searchParams }: DashboardPageProps
             csrfToken: state.csrfToken,
             sessionKind: state.sessionKind,
           }}
+          supabaseSettings={state.supabase}
         />
       );
     case "login":
@@ -49,16 +53,12 @@ export default async function DashboardPage({ searchParams }: DashboardPageProps
                   ? "The password-reset link is invalid or expired. Request a new one."
                 : query.authError === "configuration"
                   ? "Supabase authentication is not configured."
+                : query.authError === "unavailable"
+                  ? "The sign-in service did not respond. Open the link from your email again in a moment."
                   : undefined
           }
+          supabaseSettings={state.supabase}
         />
-      );
-    case "misconfigured":
-      return (
-        <AccessPanel title="Hosted authentication is misconfigured">
-          Set the API URL, public origin, Supabase project URL, and publishable key
-          together. The dashboard will not start a partial authentication setup.
-        </AccessPanel>
       );
     default: {
       const exhaustive: never = state;
@@ -70,37 +70,19 @@ export default async function DashboardPage({ searchParams }: DashboardPageProps
 function LoginPanel({
   developmentAdminEnabled,
   initialMessage,
+  supabaseSettings,
 }: {
   developmentAdminEnabled: boolean;
   initialMessage: string | undefined;
+  supabaseSettings: SupabaseBrowserSettings;
 }) {
   return (
     <AccessPanel title="Welcome to Sisyphus">
       <AuthPanel
         developmentAdminEnabled={developmentAdminEnabled}
         initialMessage={initialMessage}
+        supabaseSettings={supabaseSettings}
       />
     </AccessPanel>
-  );
-}
-
-function AccessPanel({
-  title,
-  children,
-}: {
-  title: string;
-  children: ReactNode;
-}) {
-  return (
-    <main className="access-page">
-      <section className="access-card">
-        <div className="access-brand">
-          <span className="sisyphus-logo access-logo" aria-hidden="true" />
-          <span>Sisyphus</span>
-        </div>
-        <h1>{title}</h1>
-        <div className="access-copy">{children}</div>
-      </section>
-    </main>
   );
 }

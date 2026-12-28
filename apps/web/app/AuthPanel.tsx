@@ -1,140 +1,87 @@
 "use client";
 
 import { useRouter } from "next/navigation";
-import { type FormEvent, useMemo, useState } from "react";
+import { type FormEvent, useMemo, useState, useTransition } from "react";
 import {
-  parseAuthEmail,
-  parseEmailPassword,
-  parseSignUpCredentials,
-} from "../lib/auth-input";
-import { createSupabaseBrowserClient } from "../lib/supabase/browser";
+  type AuthOutcome,
+  openLocalAdminSession,
+  requestPasswordReset,
+  signIn,
+  signUp,
+} from "../lib/auth-actions";
+import {
+  createSupabaseBrowserClient,
+  type SupabaseBrowserSettings,
+} from "../lib/supabase/browser";
 
 type AuthMode = "local-admin" | "recover" | "sign-in" | "sign-up";
 
 export function AuthPanel({
   developmentAdminEnabled,
   initialMessage,
+  supabaseSettings,
 }: {
   developmentAdminEnabled: boolean;
   initialMessage: string | undefined;
+  supabaseSettings: SupabaseBrowserSettings;
 }) {
   const router = useRouter();
-  const supabase = useMemo(() => createSupabaseBrowserClient(), []);
+  const { projectUrl, publishableKey } = supabaseSettings;
+  const supabase = useMemo(
+    () => createSupabaseBrowserClient({ projectUrl, publishableKey }),
+    [projectUrl, publishableKey],
+  );
   const [mode, setMode] = useState<AuthMode>(
     developmentAdminEnabled ? "local-admin" : "sign-in",
   );
-  const [pending, setPending] = useState(false);
+  const [submitting, setSubmitting] = useState(false);
+  const [opening, startOpening] = useTransition();
   const [feedback, setFeedback] = useState<string | undefined>(initialMessage);
+  const pending = submitting || opening;
+
+  function authenticate(form: FormData): Promise<AuthOutcome> {
+    const { auth } = supabase;
+    const { origin } = window.location;
+    switch (mode) {
+      case "local-admin":
+        return openLocalAdminSession({
+          fetcher: (request, init) => fetch(request, init),
+          form,
+        });
+      case "recover":
+        return requestPasswordReset({ auth, form, origin });
+      case "sign-in":
+        return signIn({ auth, form });
+      case "sign-up":
+        return signUp({ auth, form, origin });
+      default: {
+        const exhaustive: never = mode;
+        return exhaustive;
+      }
+    }
+  }
 
   async function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    setPending(true);
-    setFeedback(undefined);
+    if (pending) return;
     const form = new FormData(event.currentTarget);
-
-    if (mode === "local-admin") {
-      const response = await fetch("/api/auth/development-session", {
-        method: "POST",
-        credentials: "same-origin",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          username: form.get("username"),
-          password: form.get("password"),
-        }),
-      });
-      if (!response.ok) {
-        setFeedback("The username or password is incorrect.");
-        setPending(false);
-        return;
-      }
-      router.replace("/");
-      router.refresh();
-      return;
-    }
-
-    if (mode === "recover") {
-      let email: string;
-      try {
-        email = parseAuthEmail(form.get("email"));
-      } catch {
-        setFeedback("Enter a valid email address.");
-        setPending(false);
-        return;
-      }
-      const { error } = await supabase.auth.resetPasswordForEmail(email, {
-        redirectTo: `${window.location.origin}/auth/complete?next=${encodeURIComponent("/auth/update-password")}`,
-      });
-      setFeedback(
-        error?.status === 429
-          ? "Too many attempts. Wait a moment and try again."
-          : "If a Sisyphus account exists for that email, a reset link is on its way.",
-      );
-      setPending(false);
-      return;
-    }
-
-    if (mode === "sign-in") {
-      let credentials;
-      try {
-        credentials = parseEmailPassword({
-          email: form.get("email"),
-          password: form.get("password"),
-        });
-      } catch {
-        setFeedback("Enter a valid email and a password of at least 8 characters.");
-        setPending(false);
-        return;
-      }
-      const { error } = await supabase.auth.signInWithPassword(credentials);
-      if (error !== null) {
-        setFeedback("The email or password is incorrect.");
-        setPending(false);
-        return;
-      }
-      router.replace("/");
-      router.refresh();
-      return;
-    }
-
-    let credentials;
+    setSubmitting(true);
+    setFeedback(undefined);
     try {
-      credentials = parseSignUpCredentials({
-        email: form.get("email"),
-        name: form.get("name"),
-        password: form.get("password"),
+      const outcome = await authenticate(form);
+      if (outcome.kind === "feedback") {
+        setFeedback(outcome.message);
+        return;
+      }
+      startOpening(() => {
+        router.replace("/");
+        router.refresh();
       });
     } catch {
-      setFeedback(
-        "Enter your name, a valid email, and a password of at least 8 characters.",
-      );
-      setPending(false);
-      return;
+      setFeedback("Authentication could not be completed. Try again.");
+    } finally {
+      setSubmitting(false);
     }
-
-    const { data, error } = await supabase.auth.signUp({
-      email: credentials.email,
-      password: credentials.password,
-      options: {
-        data: { name: credentials.name },
-        emailRedirectTo: `${window.location.origin}/auth/complete`,
-      },
-    });
-    if (error !== null) {
-      setFeedback(
-        error.status === 429
-          ? "Too many attempts. Wait a moment and try again."
-          : "The account could not be created. Check the details and try again.",
-      );
-      setPending(false);
-      return;
-    }
-    if (data.session !== null) {
-      router.replace("/");
-      router.refresh();
-      return;
-    }
-    setFeedback("Check your inbox to confirm the account, then return to sign in.");
-    setPending(false);
   }
 
   return (

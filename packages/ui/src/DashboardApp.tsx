@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState, type KeyboardEvent } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type KeyboardEvent } from "react";
 
 import { EngineeringExecutionBackendSchema } from "./contracts.js";
 import type {
@@ -34,7 +34,7 @@ interface DashboardAppProps {
   readonly client: SisyphusDataClient;
   readonly hostContext?: HostContext;
   readonly accountLabel?: string | undefined;
-  readonly onSignOut?: (() => void) | undefined;
+  readonly onSignOut?: (() => void | Promise<void>) | undefined;
   readonly readLocalEvidence?: (
     eventId: string,
   ) => Promise<{ readonly evidence: string; readonly digest: string }>;
@@ -47,6 +47,7 @@ export function DashboardApp({ client, hostContext, accountLabel, onSignOut }: D
   const [error, setError] = useState<string>();
   const [taskDraft, setTaskDraft] = useState("");
   const [taskSubmissionMessage, setTaskSubmissionMessage] = useState<string>();
+  const [taskSubmissionFailed, setTaskSubmissionFailed] = useState(false);
   const [submittingTask, setSubmittingTask] = useState(false);
   const [clearingPromptHistory, setClearingPromptHistory] = useState(false);
   const [promptHistoryMessage, setPromptHistoryMessage] = useState<string>();
@@ -54,6 +55,19 @@ export function DashboardApp({ client, hostContext, accountLabel, onSignOut }: D
   const [executionMessage, setExecutionMessage] = useState<string>();
   const [view, setView] = useState<"overview" | "skills">("overview");
   const [theme, setTheme] = useState<AppTheme>("dark");
+  const [signOutError, setSignOutError] = useState<string>();
+  const [signingOut, setSigningOut] = useState(false);
+  const snapshotReads = useRef({ started: 0, settled: 0 });
+
+  // A read that was already on its way when something changed describes the
+  // state before the change. Marking it as settled makes its result ignored.
+  const applyChange = useCallback(
+    (change: (current: DashboardSnapshot) => DashboardSnapshot) => {
+      snapshotReads.current.settled = snapshotReads.current.started;
+      setSnapshot((current) => (current === undefined ? current : change(current)));
+    },
+    [],
+  );
 
   useEffect(() => {
     const storedTheme = readStoredTheme();
@@ -71,34 +85,33 @@ export function DashboardApp({ client, hostContext, accountLabel, onSignOut }: D
   const submitTask = useCallback(async (modelTier: EngineeringModelTier): Promise<boolean> => {
     const request = taskDraft.trim();
     if (request.length < 20) {
+      setTaskSubmissionFailed(true);
       setTaskSubmissionMessage("Describe the project in at least 20 characters.");
       return false;
     }
     setSubmittingTask(true);
+    setTaskSubmissionFailed(false);
     setTaskSubmissionMessage(undefined);
     try {
       const response = await client.createEngineeringTask({ request, modelTier });
       setSubmittedOperation(response.operation);
-      setSnapshot((current) =>
-        current === undefined
-          ? current
-          : {
-              ...current,
-              engineering: {
-                ...current.engineering,
-                operations: [
-                  response.operation,
-                  ...current.engineering.operations.filter(
-                    (operation) => operation.id !== response.operation.id,
-                  ),
-                ].slice(0, 20),
-              },
-            },
-      );
+      applyChange((current) => ({
+        ...current,
+        engineering: {
+          ...current.engineering,
+          operations: [
+            response.operation,
+            ...current.engineering.operations.filter(
+              (operation) => operation.id !== response.operation.id,
+            ),
+          ].slice(0, 20),
+        },
+      }));
       setTaskDraft("");
       setTaskSubmissionMessage("Task accepted. Sisyphus is waiting for the orchestrator to lease it.");
       return true;
     } catch (reason: unknown) {
+      setTaskSubmissionFailed(true);
       setTaskSubmissionMessage(
         reason instanceof Error ? reason.message : "The task could not be created.",
       );
@@ -106,7 +119,7 @@ export function DashboardApp({ client, hostContext, accountLabel, onSignOut }: D
     } finally {
       setSubmittingTask(false);
     }
-  }, [client, taskDraft]);
+  }, [applyChange, client, taskDraft]);
 
   const clearPromptHistory = useCallback(async () => {
     setClearingPromptHistory(true);
@@ -137,8 +150,7 @@ export function DashboardApp({ client, hostContext, accountLabel, onSignOut }: D
       const response = next === "running"
         ? await client.startEngineeringExecution()
         : await client.stopEngineeringExecution();
-      const nextSnapshot = await client.getDashboard({});
-      setSnapshot(nextSnapshot);
+      applyChange((current) => withExecution(current, response.execution));
       setExecutionMessage(
         response.execution.status === "running"
           ? "Execution started. The orchestrator can now lease queued tasks."
@@ -151,15 +163,14 @@ export function DashboardApp({ client, hostContext, accountLabel, onSignOut }: D
     } finally {
       setChangingExecution(false);
     }
-  }, [client]);
+  }, [applyChange, client]);
 
   const changeExecutionBackend = useCallback(async (backend: EngineeringExecutionBackend) => {
     setChangingExecution(true);
     setExecutionMessage(undefined);
     try {
       const response = await client.setEngineeringExecutionBackend({ backend });
-      const nextSnapshot = await client.getDashboard({});
-      setSnapshot(nextSnapshot);
+      applyChange((current) => withExecution(current, response.execution));
       setExecutionMessage(
         response.execution.backend === "codebuild"
           ? "AWS sandbox selected. Start execution when you are ready to run queued tasks in CodeBuild."
@@ -172,7 +183,7 @@ export function DashboardApp({ client, hostContext, accountLabel, onSignOut }: D
     } finally {
       setChangingExecution(false);
     }
-  }, [client]);
+  }, [applyChange, client]);
 
   useEffect(() => {
     let active = true;
@@ -183,10 +194,16 @@ export function DashboardApp({ client, hostContext, accountLabel, onSignOut }: D
       refreshTimer = setTimeout(() => void refresh(), dashboardRefreshMilliseconds);
     };
     const refresh = async () => {
+      const reads = snapshotReads.current;
+      reads.started += 1;
+      const read = reads.started;
       try {
         const nextSnapshot = await client.getDashboard({});
         if (!active) return;
-        setSnapshot(nextSnapshot);
+        if (read > reads.settled) {
+          reads.settled = read;
+          setSnapshot(nextSnapshot);
+        }
         setError(undefined);
       } catch (reason: unknown) {
         if (!active) return;
@@ -210,6 +227,21 @@ export function DashboardApp({ client, hostContext, accountLabel, onSignOut }: D
     };
   }, [client]);
 
+  const signOut = async () => {
+    if (onSignOut === undefined || signingOut) return;
+    setSigningOut(true);
+    setSignOutError(undefined);
+    try {
+      await onSignOut();
+    } catch (reason: unknown) {
+      setSignOutError(
+        reason instanceof Error ? reason.message : "Sign-out did not complete. Try again.",
+      );
+    } finally {
+      setSigningOut(false);
+    }
+  };
+
   return (
     <ReferenceDashboard
       accountLabel={accountLabel}
@@ -219,19 +251,29 @@ export function DashboardApp({ client, hostContext, accountLabel, onSignOut }: D
       error={error}
       execution={snapshot?.engineering.execution}
       executionMessage={executionMessage}
+      hostContext={hostContext}
       loading={loading}
       onExecutionBackendChange={(backend) => void changeExecutionBackend(backend)}
       onExecutionChange={(next) => void changeExecution(next)}
-      onSignOut={onSignOut}
+      onSignOut={onSignOut === undefined ? undefined : () => void signOut()}
       onTaskDraftChange={setTaskDraft}
       onTaskSubmit={submitTask}
       submittedOperation={submittedOperation}
+      signOutError={signOutError}
       snapshot={snapshot}
       submittingTask={submittingTask}
       taskDraft={taskDraft}
+      taskSubmissionFailed={taskSubmissionFailed}
       taskSubmissionMessage={taskSubmissionMessage}
     />
   );
+}
+
+function withExecution(
+  snapshot: DashboardSnapshot,
+  execution: DashboardSnapshot["engineering"]["execution"],
+): DashboardSnapshot {
+  return { ...snapshot, engineering: { ...snapshot.engineering, execution } };
 }
 
 function Overview(input: {
@@ -1002,7 +1044,7 @@ function ConnectionSignal(input: {
     if (input.context.worker.kind === "offline") {
       return <><span className="status-dot status-dot--warning" /><div><strong>Worker offline</strong><span>{input.context.worker.reason}</span></div></>;
     }
-    return <><span className="status-dot status-dot--active" /><div><strong>Worker online</strong><span>{input.context.worker.pendingUploads} events pending</span></div></>;
+    return <><span className="status-dot status-dot--active" /><div><strong>Worker online</strong><span>Version {input.context.worker.version}</span></div></>;
   }
   const connected = input.dataSource === "authenticated-session" || input.dataSource === "remote-api";
   return <><span className={connected ? "status-dot status-dot--active" : "status-dot status-dot--warning"} /><div><strong>{connected ? "Control plane connected" : "Control plane required"}</strong><span>{connected ? "Automatic live refresh" : "No sample data loaded"}</span></div></>;

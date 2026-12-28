@@ -299,12 +299,28 @@ export const SkillRegistryDetailResponseSchema = z.object({
 }).strict();
 export type SkillRegistryDetailResponse = z.infer<typeof SkillRegistryDetailResponseSchema>;
 
+const SkillSourceRevisionSchema = z.string().regex(/^[a-f0-9]{64}$/u);
+
+/** The revision from the preview. Without it, the newest version is applied unreviewed. */
+export const SkillRegistrySyncRequestSchema = z.object({
+  expectedRevision: SkillSourceRevisionSchema.optional(),
+}).strict();
+export type SkillRegistrySyncRequest = z.infer<typeof SkillRegistrySyncRequestSchema>;
+
+/** Sources that could not be read. Their skills stay as they were. */
+export const SkillSourceFailureSchema = z.object({
+  source: z.string().min(1),
+  message: z.string().min(1),
+}).strict();
+export type SkillSourceFailure = z.infer<typeof SkillSourceFailureSchema>;
+
 export const SkillRegistrySyncResponseSchema = z.object({
   added: z.number().int().nonnegative(),
   updated: z.number().int().nonnegative(),
   unchanged: z.number().int().nonnegative(),
   total: z.number().int().nonnegative(),
   syncedAt: z.string().datetime(),
+  failedSources: z.array(SkillSourceFailureSchema).optional(),
 }).strict();
 export type SkillRegistrySyncResponse = z.infer<typeof SkillRegistrySyncResponseSchema>;
 
@@ -314,7 +330,8 @@ export const SkillRegistrySyncPreviewSchema = z.object({
   unchanged: z.number().int().nonnegative(),
   total: z.number().int().nonnegative(),
   localEnhancements: z.number().int().nonnegative(),
-  sourceRevision: z.string().min(1),
+  sourceRevision: SkillSourceRevisionSchema,
+  failedSources: z.array(SkillSourceFailureSchema).optional(),
 }).strict();
 export type SkillRegistrySyncPreview = z.infer<typeof SkillRegistrySyncPreviewSchema>;
 
@@ -664,6 +681,48 @@ export type EngineeringOperationSummary = z.infer<
   typeof EngineeringOperationSummarySchema
 >;
 
+/** One coding agent, as "sisyphus connections --json" describes it. */
+export const LocalAgentSchema = z
+  .object({
+    id: z.string().trim().min(1),
+    label: z.string().trim().min(1),
+    installed: z.boolean(),
+    version: z.string().nullable(),
+    homepage: z.string().nullable(),
+  })
+  .strict();
+export type LocalAgent = z.infer<typeof LocalAgentSchema>;
+export const LocalAgentListSchema = z.object({ agents: z.array(LocalAgentSchema) }).strict();
+
+export const LocalRunVerdictSchema = z.enum(["passed", "not-tested", "needs-attention", "stopped"]);
+export type LocalRunVerdict = z.infer<typeof LocalRunVerdictSchema>;
+
+/** What "sisyphus run --events" prints: one JSON object per line. The Swift app reads the same lines. */
+export const LocalRunMessageSchema = z.discriminatedUnion("type", [
+  z.object({ type: z.literal("started"), agents: z.array(z.string().min(1)).min(1) }).strict(),
+  z
+    .object({
+      type: z.literal("progress"),
+      event: EngineeringEventSummarySchema,
+      operation: EngineeringOperationSummarySchema,
+    })
+    .strict(),
+  z
+    .object({
+      type: z.literal("finished"),
+      verdict: LocalRunVerdictSchema,
+      seconds: z.number().nonnegative(),
+      tokens: z.number().int().nonnegative(),
+      branch: z.string().min(1).nullable(),
+      /** Requirements that the branch does not contain. */
+      leftOut: z.array(z.string().min(1)),
+      operation: EngineeringOperationSummarySchema,
+    })
+    .strict(),
+  z.object({ type: z.literal("failed"), message: z.string().min(1) }).strict(),
+]);
+export type LocalRunMessage = z.infer<typeof LocalRunMessageSchema>;
+
 export const CreateEngineeringTaskResponseSchema = z
   .object({ operation: EngineeringOperationSummarySchema })
   .strict();
@@ -811,8 +870,9 @@ export const HostContextSchema = z.discriminatedUnion("kind", [
           .object({
             kind: z.literal("online"),
             version: z.string().min(1),
-            pendingUploads: z.number().int().nonnegative(),
             policyMode: WorkerPolicyModeSchema,
+            /** Only while the worker uses a signed policy that has expired. */
+            policyExpiredAt: z.string().datetime().optional(),
           })
           .strict(),
         z.object({ kind: z.literal("offline"), reason: z.string().min(1) }).strict(),

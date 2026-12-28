@@ -10,6 +10,11 @@ import type { HostedConfiguration } from "./hosted-config";
 
 type ConfiguredHostedMode = Extract<HostedConfiguration, { kind: "configured" }>;
 
+const defaultTimeoutMilliseconds = 10_000;
+// The control plane allows one Git transfer 20 seconds and then reads every
+// skill, so synchronization needs longer than an ordinary request.
+export const skillSyncTimeoutMilliseconds = 60_000;
+
 export type ControlPlaneCredential =
   | {
       readonly kind: "supabase";
@@ -50,6 +55,7 @@ export async function requestControlPlane<T>(input: {
   path: string;
   method?: "GET" | "POST" | "DELETE";
   body?: unknown;
+  timeoutMilliseconds?: number;
   parse: (payload: unknown) => T;
 }): Promise<ControlPlaneResult<T>> {
   const credential =
@@ -68,7 +74,9 @@ export async function requestControlPlane<T>(input: {
         ...(input.body === undefined ? {} : { "Content-Type": "application/json" }),
       },
       ...(input.body === undefined ? {} : { body: JSON.stringify(input.body) }),
-      signal: AbortSignal.timeout(10_000),
+      signal: AbortSignal.timeout(
+        input.timeoutMilliseconds ?? defaultTimeoutMilliseconds,
+      ),
     });
   } catch {
     return localError({

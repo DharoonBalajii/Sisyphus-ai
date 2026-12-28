@@ -12,6 +12,7 @@ import type {
   SkillRegistryDetailResponse,
   SkillRegistryListResponse,
   SkillRegistrySyncPreview,
+  SkillRegistrySyncRequest,
   SkillRegistrySyncResponse,
   ResolveSkillImprovementProposal,
 } from "./contracts.js";
@@ -37,9 +38,12 @@ export interface SisyphusDataClient {
   ): Promise<RestoreSkillResponse>;
   listSkillRegistry(): Promise<SkillRegistryListResponse>;
   getSkillRegistryDetail(skillId: string): Promise<SkillRegistryDetailResponse>;
-  syncSkillRegistry(): Promise<SkillRegistrySyncResponse>;
   previewSkillRegistrySync(): Promise<SkillRegistrySyncPreview>;
+  /** Applies the update from `previewSkillRegistrySync` when its revision is passed along. */
+  syncSkillRegistry(input?: SkillRegistrySyncRequest): Promise<SkillRegistrySyncResponse>;
   createCustomSkill(input: CreateCustomSkill): Promise<SkillRegistryDetailResponse>;
+  /** Lets agents use a draft custom skill. */
+  activateCustomSkill(skillId: string): Promise<SkillRegistryDetailResponse>;
   resolveSkillImprovementProposal(
     skillId: string,
     proposalId: string,
@@ -47,11 +51,15 @@ export interface SisyphusDataClient {
   ): Promise<SkillRegistryDetailResponse>;
 }
 
+/** The skills on offer are no longer the ones that were reviewed. */
+export const skillSourceMovedCode = "skill_source_moved";
+
 export class SisyphusApiError extends Error {
   public constructor(
     message: string,
     public readonly status: number,
     public readonly requestId: string | undefined,
+    public readonly code?: string | undefined,
   ) {
     super(message);
     this.name = "SisyphusApiError";

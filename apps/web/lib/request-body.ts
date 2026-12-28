@@ -1,5 +1,11 @@
 import "server-only";
 
+// A character can take six bytes as an escaped JSON sequence, and three bytes in
+// scripts such as Tamil or Chinese. Limits counted in characters need that room.
+export function maximumJsonBytes(characters: number): number {
+  return characters * 6 + 1_024;
+}
+
 export function requestMediaType(headers: Headers): string {
   return (headers.get("content-type")?.split(";", 1)[0] ?? "")
     .trim()

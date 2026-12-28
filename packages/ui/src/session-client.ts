@@ -1,6 +1,6 @@
 import { z } from "zod";
+import { readApiResponse, requestTimeout } from "./api-response.js";
 import {
-  ApiErrorSchema,
   ClearEngineeringHistoryResponseSchema,
   EngineeringExecutionBackendChangeSchema,
   EngineeringExecutionControlResponseSchema,
@@ -13,18 +13,16 @@ import {
   SkillRegistryDetailResponseSchema,
   SkillRegistryListResponseSchema,
   SkillRegistrySyncPreviewSchema,
+  SkillRegistrySyncRequestSchema,
   SkillRegistrySyncResponseSchema,
   ResolveSkillImprovementProposalSchema,
 } from "./contracts.js";
-import {
-  SisyphusApiError,
-  type Fetcher,
-  type SisyphusDataClient,
-} from "./data-client.js";
+import type { Fetcher, SisyphusDataClient } from "./data-client.js";
 
 export function createSessionDataClient(input: {
   csrfToken: string;
   fetcher?: Fetcher;
+  onSessionEnded?: () => void;
 }): SisyphusDataClient {
   const csrfToken = HostedCsrfTokenSchema.parse(input.csrfToken);
   const fetcher: Fetcher =
@@ -51,17 +49,10 @@ export function createSessionDataClient(input: {
       ...(options.body === undefined
         ? {}
         : { body: JSON.stringify(options.body) }),
+      signal: requestTimeout(method),
     });
-    const payload: unknown = await response.json();
-    if (!response.ok) {
-      const parsedError = ApiErrorSchema.safeParse(payload);
-      throw new SisyphusApiError(
-        parsedError.success ? parsedError.data.message : `Request failed (${response.status})`,
-        response.status,
-        parsedError.success ? parsedError.data.requestId : undefined,
-      );
-    }
-    return options.schema.parse(payload);
+    if (response.status === 401) input.onSessionEnded?.();
+    return readApiResponse(response, options.schema);
   }
 
   return {
@@ -127,8 +118,20 @@ export function createSessionDataClient(input: {
     async getSkillRegistryDetail(skillId) {
       return request({ path: `/api/skill-registry/${encodeURIComponent(skillId)}`, schema: SkillRegistryDetailResponseSchema });
     },
-    async syncSkillRegistry() {
-      return request({ path: "/api/skill-registry/sync", schema: SkillRegistrySyncResponseSchema, method: "POST" });
+    async syncSkillRegistry(input) {
+      return request({
+        path: "/api/skill-registry/sync",
+        schema: SkillRegistrySyncResponseSchema,
+        method: "POST",
+        ...(input === undefined ? {} : { body: SkillRegistrySyncRequestSchema.parse(input) }),
+      });
+    },
+    async activateCustomSkill(skillId) {
+      return request({
+        path: `/api/skill-registry/${encodeURIComponent(skillId)}/activate`,
+        schema: SkillRegistryDetailResponseSchema,
+        method: "POST",
+      });
     },
     async previewSkillRegistrySync() {
       return request({ path: "/api/skill-registry/sync/preview", schema: SkillRegistrySyncPreviewSchema, method: "POST" });

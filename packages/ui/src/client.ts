@@ -1,6 +1,6 @@
 import { z } from "zod";
+import { readApiResponse, requestTimeout } from "./api-response.js";
 import {
-  ApiErrorSchema,
   ClearEngineeringHistoryResponseSchema,
   EngineeringExecutionBackendChangeSchema,
   EngineeringExecutionControlResponseSchema,
@@ -12,14 +12,11 @@ import {
   SkillRegistryDetailResponseSchema,
   SkillRegistryListResponseSchema,
   SkillRegistrySyncPreviewSchema,
+  SkillRegistrySyncRequestSchema,
   SkillRegistrySyncResponseSchema,
   ResolveSkillImprovementProposalSchema,
 } from "./contracts.js";
-import {
-  SisyphusApiError,
-  type Fetcher,
-  type SisyphusDataClient,
-} from "./data-client.js";
+import type { Fetcher, SisyphusDataClient } from "./data-client.js";
 
 export function createHttpDataClient(input: {
   baseUrl: string;
@@ -36,26 +33,20 @@ export function createHttpDataClient(input: {
     method?: "GET" | "POST" | "DELETE";
     body?: unknown;
   }): Promise<T> {
+    const method = options.method ?? "GET";
     const response = await fetcher(`${baseUrl}${options.path}`, {
-      method: options.method ?? "GET",
+      method,
       headers: {
         Authorization: `Bearer ${input.token}`,
-        "Content-Type": "application/json",
+        // The control plane rejects an empty body that is declared as JSON.
+        ...(options.body === undefined ? {} : { "Content-Type": "application/json" }),
       },
       ...(options.body === undefined
         ? {}
         : { body: JSON.stringify(options.body) }),
+      signal: requestTimeout(method),
     });
-    const payload: unknown = await response.json();
-    if (!response.ok) {
-      const parsedError = ApiErrorSchema.safeParse(payload);
-      throw new SisyphusApiError(
-        parsedError.success ? parsedError.data.message : `Request failed (${response.status})`,
-        response.status,
-        parsedError.success ? parsedError.data.requestId : undefined,
-      );
-    }
-    return options.schema.parse(payload);
+    return readApiResponse(response, options.schema);
   }
 
   return {
@@ -121,8 +112,20 @@ export function createHttpDataClient(input: {
     async getSkillRegistryDetail(skillId) {
       return request({ path: `/v1/skill-registry/${encodeURIComponent(skillId)}`, schema: SkillRegistryDetailResponseSchema });
     },
-    async syncSkillRegistry() {
-      return request({ path: "/v1/skill-registry/sync", schema: SkillRegistrySyncResponseSchema, method: "POST" });
+    async syncSkillRegistry(input) {
+      return request({
+        path: "/v1/skill-registry/sync",
+        schema: SkillRegistrySyncResponseSchema,
+        method: "POST",
+        ...(input === undefined ? {} : { body: SkillRegistrySyncRequestSchema.parse(input) }),
+      });
+    },
+    async activateCustomSkill(skillId) {
+      return request({
+        path: `/v1/skill-registry/${encodeURIComponent(skillId)}/activate`,
+        schema: SkillRegistryDetailResponseSchema,
+        method: "POST",
+      });
     },
     async previewSkillRegistrySync() {
       return request({ path: "/v1/skill-registry/sync/preview", schema: SkillRegistrySyncPreviewSchema, method: "POST" });

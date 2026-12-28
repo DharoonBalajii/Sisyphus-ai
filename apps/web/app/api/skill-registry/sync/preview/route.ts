@@ -1,7 +1,10 @@
 import { SkillRegistrySyncPreviewSchema } from "@sisyphus/ui/contracts";
 import type { NextRequest } from "next/server";
 
-import { requestControlPlane } from "../../../../../lib/control-plane";
+import {
+  requestControlPlane,
+  skillSyncTimeoutMilliseconds,
+} from "../../../../../lib/control-plane";
 import { authenticatedMutation } from "../../../../../lib/hosted-session";
 import { apiFailure, controlPlaneResponse } from "../../../../../lib/route-response";
 
@@ -24,6 +27,7 @@ export async function POST(request: NextRequest) {
     credential: authentication.credential,
     path: "/v1/skill-registry/sync/preview",
     method: "POST",
+    timeoutMilliseconds: skillSyncTimeoutMilliseconds,
     parse: (payload) => SkillRegistrySyncPreviewSchema.parse(payload),
   });
   return controlPlaneResponse(result);
