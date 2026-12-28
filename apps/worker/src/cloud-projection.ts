@@ -14,7 +14,15 @@ import {
 import { z } from "zod";
 
 import type { EvidenceRecord } from "./evidence-vault.js";
-import { REDACTION_RULESET_VERSION, redactEvidence } from "./redaction.js";
+import {
+  REDACTION_RULESET_VERSION,
+  WITHHELD_EVIDENCE,
+  redactEvidenceOrWithhold,
+} from "./redaction.js";
+
+// CloudSupervisionRecordSchema rejects longer lists.
+const MAXIMUM_CLOUD_FINDINGS = 50;
+const MAXIMUM_CLOUD_CANDIDATES = 100;
 
 const NativeProjectSchema = z.object({ cwd: z.string().trim().min(1) }).passthrough();
 
@@ -35,7 +43,7 @@ function sha256(value: string): string {
 }
 
 function redactText(value: string, maximumCharacters: number): string {
-  return redactEvidence({ source: value, maximumCharacters }).text;
+  return redactEvidenceOrWithhold({ source: value, maximumCharacters });
 }
 
 function projectName(nativeEvent: unknown): string {
@@ -71,7 +79,8 @@ function redactedExcerpts(input: {
   const source = excerptSource(input.event);
   if (
     policy?.kind !== "redacted-excerpts" ||
-    !policy.sources.includes(source)
+    !policy.sources.includes(source) ||
+    input.evidence.redactedExcerpt === WITHHELD_EVIDENCE
   ) {
     return [];
   }
@@ -87,12 +96,12 @@ function redactedExcerpts(input: {
   ];
 }
 
-function cloudFinding(finding: EvaluationFinding) {
-  return {
+function cloudFindings(findings: readonly EvaluationFinding[]) {
+  return findings.slice(0, MAXIMUM_CLOUD_FINDINGS).map((finding) => ({
     criterion: redactText(finding.criterion, 160),
     message: redactText(finding.message, 4_000),
     correction: redactText(finding.correction, 4_000),
-  };
+  }));
 }
 
 function evaluationMetadata(input: {
@@ -129,7 +138,7 @@ function evaluationMetadata(input: {
         kind: "retryable-failure" as const,
         score: evaluation.score ?? 0,
         retryOrdinal: evaluation.retryOrdinal,
-        findings: evaluation.findings.map(cloudFinding),
+        findings: cloudFindings(evaluation.findings),
       };
     case "terminal-failure":
       return {
@@ -137,7 +146,7 @@ function evaluationMetadata(input: {
         kind: "terminal-failure" as const,
         score: evaluation.score ?? 0,
         reason: evaluation.reason,
-        findings: evaluation.findings.map(cloudFinding),
+        findings: cloudFindings(evaluation.findings),
       };
     case "inconclusive":
       if (evaluation.advisory === undefined) {
@@ -160,7 +169,7 @@ function evaluationMetadata(input: {
             : {
                 kind: "fail" as const,
                 score: evaluation.advisory.result.score,
-                findings: evaluation.advisory.result.findings.map(cloudFinding),
+                findings: cloudFindings(evaluation.advisory.result.findings),
               },
       };
     default: {
@@ -173,7 +182,16 @@ function evaluationMetadata(input: {
 function resolutionProof(
   decision: Extract<SupervisionDecision, { kind: "prompt-decision" }>,
 ) {
-  const candidates = decision.resolution.candidates.map((entry) => ({
+  const ranked = decision.resolution.candidates;
+  const selected = ranked.find((entry) => entry.outcome.kind === "selected");
+  const reported =
+    ranked.length <= MAXIMUM_CLOUD_CANDIDATES || selected === undefined
+      ? ranked.slice(0, MAXIMUM_CLOUD_CANDIDATES)
+      : [
+          selected,
+          ...ranked.filter((entry) => entry !== selected).slice(0, MAXIMUM_CLOUD_CANDIDATES - 1),
+        ];
+  const candidates = reported.map((entry) => ({
     skillVersionId: entry.candidate.skillVersionId,
     administratorPriority: entry.candidate.administratorPriority,
     specificity: entry.candidate.specificity,

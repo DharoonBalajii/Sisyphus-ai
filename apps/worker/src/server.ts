@@ -36,6 +36,8 @@ interface WorkerHttpServerInput {
   readonly mcpHandler: RequestListener;
   readonly desktopToken?: LocalBearerToken;
   readonly evidenceBroker?: LocalEvidenceBrokerPort;
+  /** When the signed policy in use expired, if it has. */
+  readonly policyExpiredAt?: (() => Date | undefined) | undefined;
   readonly onError?: ((error: unknown) => void) | undefined;
 }
 
@@ -96,12 +98,25 @@ async function readJson(request: IncomingMessage): Promise<unknown> {
   }
 }
 
+// A request target such as "//" is valid HTTP but not a valid URL.
+function requestUrl(request: IncomingMessage): URL | undefined {
+  try {
+    return new URL(request.url ?? "/", "http://worker.local");
+  } catch {
+    return undefined;
+  }
+}
+
 async function handleRequest(
   input: WorkerHttpServerInput,
   request: IncomingMessage,
   response: ServerResponse,
 ): Promise<void> {
-  const url = new URL(request.url ?? "/", "http://worker.local");
+  const url = requestUrl(request);
+  if (url === undefined) {
+    writeJson(response, 400, { error: "invalid-request" });
+    return;
+  }
   if (url.pathname === "/v1/challenge") {
     if (request.method !== "GET") {
       writeJson(response, 405, { error: "method-not-allowed" });
@@ -145,10 +160,15 @@ async function handleRequest(
       writeJson(response, 405, { error: "method-not-allowed" });
       return;
     }
+    // Any local process can read this, so it says nothing else about the policy.
+    const policyExpiredAt = input.policyExpiredAt?.();
     writeJson(response, 200, {
       status: "ok",
       service: "sisyphus-worker",
       version: "0.1.0",
+      ...(policyExpiredAt === undefined
+        ? {}
+        : { policyExpiredAt: policyExpiredAt.toISOString() }),
     });
     return;
   }
@@ -218,6 +238,13 @@ async function handleRequest(
 
 export function createWorkerHttpServer(input: WorkerHttpServerInput): Server {
   return createServer((request, response) => {
-    void handleRequest(input, request, response);
+    handleRequest(input, request, response).catch((error: unknown) => {
+      input.onError?.(error);
+      if (!response.headersSent) {
+        writeJson(response, 500, { error: "request-failed" });
+        return;
+      }
+      response.destroy();
+    });
   });
 }

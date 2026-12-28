@@ -10,6 +10,31 @@ import { loadWorkerConfiguration } from "./config.js";
 const hookToken = "hook_token_0123456789abcdefghijklmnopqrstuvwxyz";
 const mcpToken = "mcp_token_0123456789abcdefghijklmnopqrstuvwxyz0";
 
+async function loadWithChecks(timeouts: readonly number[]) {
+  const directory = await mkdtemp(join(tmpdir(), "sisyphus-config-"));
+  const policyPath = join(directory, "policy.json");
+  await writeFile(
+    policyPath,
+    JSON.stringify({
+      deterministicChecks: timeouts.map((timeoutMilliseconds, index) => ({
+        id: `check-${index}`,
+        executable: "pnpm",
+        arguments: ["test"],
+        workingDirectory: directory,
+        timeoutMilliseconds,
+      })),
+    }),
+  );
+  return loadWorkerConfiguration({
+    environment: {
+      SISYPHUS_DATA_DIR: directory,
+      SISYPHUS_HOOK_TOKEN: hookToken,
+      SISYPHUS_MCP_TOKEN: mcpToken,
+      SISYPHUS_POLICY_FILE: policyPath,
+    },
+  });
+}
+
 describe("loadWorkerConfiguration", () => {
   it("validates a local policy file and control-plane settings", async () => {
     const directory = await mkdtemp(join(tmpdir(), "sisyphus-config-"));
@@ -81,6 +106,21 @@ describe("loadWorkerConfiguration", () => {
         },
       }),
     ).rejects.toThrow("together");
+  });
+
+  it.each([
+    ["one check above the evaluation deadline", [60_000], "at most 7500 ms"],
+    ["one check that ends together with the deadline", [8_000], "at most 7500 ms"],
+    ["several checks that only fit one by one", [5_000, 5_000], "at most 7250 ms"],
+  ])("rejects %s and says what to change", async (_label, timeouts, limit) => {
+    await expect(loadWithChecks(timeouts)).rejects.toThrow(limit);
+    await expect(loadWithChecks(timeouts)).rejects.toThrow("Lower timeoutMilliseconds");
+  });
+
+  it("accepts checks that fit the evaluation deadline together", async () => {
+    const config = await loadWithChecks([5_000, 2_250]);
+
+    expect(config.policy.deterministicChecks).toHaveLength(2);
   });
 
   it("requires distinct high-entropy hook and MCP credentials", async () => {

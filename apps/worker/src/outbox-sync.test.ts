@@ -2,7 +2,7 @@ import { createServer } from "node:http";
 import { mkdtemp } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { LocalJournal } from "./journal.js";
 import { OutboxSynchronizer } from "./outbox-sync.js";
@@ -153,7 +153,125 @@ describe("OutboxSynchronizer", () => {
     expect(journal.pendingOutbox()).toEqual([]);
     journal.close();
   });
+
+  async function journalWith(cloudEvents: readonly unknown[]): Promise<LocalJournal> {
+    const directory = await mkdtemp(join(tmpdir(), "sisyphus-sync-"));
+    const journal = new LocalJournal({ path: join(directory, "worker.db") });
+    for (const [index, cloudEvent] of cloudEvents.entries()) {
+      journal.recordDecision({
+        eventId: `event-${index}`,
+        decision: { kind: "allow-stop" },
+        envelopeDigest: "a".repeat(64),
+        receivedAt: "2026-08-29T10:00:00.000Z",
+        evidence: { handle: `evidence-${index}`, digest: "b".repeat(64) },
+        cloudEvent,
+      });
+    }
+    return journal;
+  }
+
+  function uploadedRecords(init: RequestInit | undefined): readonly UploadedRecord[] {
+    const body = JSON.parse(String(init?.body)) as { records: readonly UploadedRecord[] };
+    return body.records;
+  }
+
+  function acceptAll(records: readonly UploadedRecord[]): Response {
+    return Response.json({ acceptedIds: records.map((record) => record.id) }, { status: 202 });
+  }
+
+  it.each([400, 409])(
+    "sets aside the one record that makes a batch fail with HTTP %i",
+    async (status) => {
+      const journal = await journalWith(
+        Array.from({ length: 20 }, (_, index) => ({ kind: index === 7 ? "poison" : "good" })),
+      );
+      const onError = vi.fn();
+      const uploaded: string[] = [];
+      const synchronizer = new OutboxSynchronizer({
+        endpoint: "http://127.0.0.1:7332",
+        deviceToken: "device-secret",
+        journal,
+        onError,
+        fetchImplementation: async (_url, init) => {
+          const records = uploadedRecords(init);
+          if (records.some((record) => record.payload.kind === "poison")) {
+            return new Response(null, { status });
+          }
+          uploaded.push(...records.map((record) => record.eventId));
+          return acceptAll(records);
+        },
+      });
+
+      await expect(synchronizer.flush()).resolves.toBe(19);
+      expect(new Set(uploaded).size).toBe(19);
+      expect(uploaded).toHaveLength(19);
+      expect(journal.pendingOutbox()).toEqual([]);
+      expect(onError).toHaveBeenCalledOnce();
+      expect(String(onError.mock.calls[0]?.[0])).toContain(`HTTP ${status}`);
+      journal.close();
+    },
+  );
+
+  it("keeps each request below the control plane body limit", async () => {
+    const journal = await journalWith([
+      ...Array.from({ length: 6 }, () => ({ kind: "good", text: "x".repeat(300_000) })),
+      { kind: "good", text: "x".repeat(1_100_000) },
+      { kind: "good" },
+    ]);
+    const sizes: number[] = [];
+    const synchronizer = new OutboxSynchronizer({
+      endpoint: "http://127.0.0.1:7332",
+      deviceToken: "device-secret",
+      journal,
+      fetchImplementation: async (_url, init) => {
+        sizes.push(Buffer.byteLength(String(init?.body)));
+        return acceptAll(uploadedRecords(init));
+      },
+    });
+
+    await expect(synchronizer.flush()).resolves.toBe(7);
+    expect(Math.max(...sizes)).toBeLessThanOrEqual(1_048_576);
+    expect(journal.pendingOutbox()).toEqual([]);
+    journal.close();
+  });
+
+  it("backs off after failures and honours Retry-After", async () => {
+    const journal = await journalWith([{ kind: "good" }]);
+    let now = 0;
+    let response = (): Response => new Response(null, { status: 503 });
+    const request = vi.fn(async (_url: unknown, init?: RequestInit) =>
+      response().ok ? acceptAll(uploadedRecords(init)) : response(),
+    );
+    const synchronizer = new OutboxSynchronizer({
+      endpoint: "http://127.0.0.1:7332",
+      deviceToken: "device-secret",
+      journal,
+      now: () => now,
+      fetchImplementation: request,
+    });
+
+    await expect(synchronizer.flush()).rejects.toThrow("503");
+    now = 1_999;
+    await expect(synchronizer.flush()).resolves.toBe(0);
+    expect(request).toHaveBeenCalledTimes(1);
+    now = 2_000;
+    response = () => new Response(null, { status: 429, headers: { "retry-after": "60" } });
+    await expect(synchronizer.flush()).rejects.toThrow("429");
+    now = 61_999;
+    await expect(synchronizer.flush()).resolves.toBe(0);
+    expect(request).toHaveBeenCalledTimes(2);
+    now = 62_000;
+    response = () => new Response(null, { status: 202 });
+    await expect(synchronizer.flush()).resolves.toBe(1);
+    journal.close();
+  });
 });
+
+interface UploadedRecord {
+  readonly id: string;
+  readonly eventId: string;
+  readonly payload: { readonly kind: string };
+}
 
 function extractFirstRecordId(input: unknown): string {
   const first = extractFirstRecord(input);

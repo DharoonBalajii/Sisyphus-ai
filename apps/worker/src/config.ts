@@ -14,11 +14,13 @@ import {
   type EvaluationConstraint,
   type RuntimeInstallationIdentity,
 } from "@sisyphus/domain";
+import { DEFAULT_JUDGE_TIMEOUT_MILLISECONDS } from "@sisyphus/kernel";
 import { z } from "zod";
 
 import {
   CommandEvaluatorInputSchema,
   CompletionGuardInputSchema,
+  maximumTotalCheckMilliseconds,
   type CommandEvaluatorInput,
   type CompletionGuardInput,
 } from "./evaluators.js";
@@ -35,6 +37,7 @@ import {
   ManagedSkillCatalogConfigurationSchema,
   type ManagedSkillCatalogConfiguration,
 } from "./managed-catalog.js";
+import { RetentionLimitsSchema, type RetentionLimits } from "./retention.js";
 
 const WorkerPolicyFileSchema = z
   .object({
@@ -46,6 +49,7 @@ const WorkerPolicyFileSchema = z
       administratorPriorities: [],
       wrappers: [],
     }),
+    retention: RetentionLimitsSchema.default(RetentionLimitsSchema.parse({})),
   })
   .strict();
 
@@ -54,6 +58,7 @@ export interface WorkerPolicyConfiguration {
   readonly deterministicChecks: readonly CommandEvaluatorInput[];
   readonly completionGuards: CompletionGuardInput;
   readonly managedCatalog: ManagedSkillCatalogConfiguration;
+  readonly retention?: RetentionLimits;
 }
 
 export interface WorkerControlPlaneConfiguration {
@@ -148,12 +153,31 @@ function parsePolicyIdentity(
   };
 }
 
+// Checks run one after another inside the evaluation deadline, which the hook's own timeouts are
+// built around. A longer check would never return a result, only an inconclusive grading.
+function assertChecksFitDeadline(checks: readonly CommandEvaluatorInput[]): void {
+  const total = checks.reduce((sum, check) => sum + check.timeoutMilliseconds, 0);
+  const maximum = maximumTotalCheckMilliseconds({
+    evaluationDeadlineMilliseconds: DEFAULT_JUDGE_TIMEOUT_MILLISECONDS,
+    checkCount: checks.length,
+  });
+  if (checks.length === 0 || total <= maximum) return;
+  const configured = checks
+    .map((check) => `${check.id}: ${check.timeoutMilliseconds} ms`)
+    .join(", ");
+  throw new Error(
+    `The deterministicChecks may run for ${total} ms in total (${configured}), but a completion has to be graded within ${DEFAULT_JUDGE_TIMEOUT_MILLISECONDS} ms, before the runtime's stop hook gives up. Lower timeoutMilliseconds so that the total is at most ${maximum} ms, and run slower checks in CI instead.`,
+  );
+}
+
 async function loadPolicy(path: string | undefined): Promise<WorkerPolicyConfiguration> {
   if (path === undefined || path.trim() === "") {
     return WorkerPolicyFileSchema.parse({});
   }
   const source = await readFile(resolve(path), "utf8");
-  return WorkerPolicyFileSchema.parse(JSON.parse(source) as unknown);
+  const policy = WorkerPolicyFileSchema.parse(JSON.parse(source) as unknown);
+  assertChecksFitDeadline(policy.deterministicChecks);
+  return policy;
 }
 
 export async function loadWorkerConfiguration(

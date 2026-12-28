@@ -28,7 +28,8 @@ import {
 import { createMcpRequestHandler } from "./mcp.js";
 import { OutboxSynchronizer } from "./outbox-sync.js";
 import { MutablePolicyProvider, PolicyBundleSynchronizer } from "./policy.js";
-import { StaticRuntimeInstallationRegistry } from "./runtime-installation-registry.js";
+import { LocalRetention, RetentionLimitsSchema, type RetentionReport } from "./retention.js";
+import { ProbedRuntimeInstallationRegistry } from "./runtime-installation-registry.js";
 import { createWorkerHttpServer } from "./server.js";
 import { SQLiteSupervisionStore } from "./sqlite-store.js";
 import { WorkerSupervisor } from "./supervisor.js";
@@ -45,9 +46,10 @@ export interface WorkerApplication {
   prepare(): Promise<
     | { readonly kind: "not-configured" }
     | { readonly kind: "refreshed" }
-    | { readonly kind: "restored"; readonly reason: string }
+    | { readonly kind: "restored"; readonly reason: string; readonly expiredAt?: string }
   >;
   synchronize(): Promise<{ readonly outboxRecords: number; readonly policyUpdated: boolean }>;
+  applyRetention(): Promise<RetentionReport>;
   close(): Promise<void>;
 }
 
@@ -64,11 +66,17 @@ export async function createWorkerApplication(
   if (input.configuration.runtimeInstallation.profile !== "local") {
     throw new Error("The bundled Codex adapter supports only the local runtime profile.");
   }
-  let codexRuntimeVersion: string | undefined;
+  const probeCodexVersion = input.codexRuntimeVersionProbe ?? probeCodexRuntimeVersion;
+  const runtimeInstallations = new ProbedRuntimeInstallationRegistry({
+    probe: async () => ({
+      installationIdentity: input.configuration.runtimeInstallation,
+      adapterVersion: createAdapterVersion("0.1.0"),
+      capabilities: codexCapabilities(await probeCodexVersion()),
+    }),
+    onError: input.onError,
+  });
   try {
-    codexRuntimeVersion = await (
-      input.codexRuntimeVersionProbe ?? probeCodexRuntimeVersion
-    )();
+    await runtimeInstallations.probe();
   } catch (error: unknown) {
     input.onError?.(
       new Error(
@@ -77,7 +85,7 @@ export async function createWorkerApplication(
       ),
     );
   }
-  await mkdir(input.configuration.dataDirectory, { recursive: true });
+  await mkdir(input.configuration.dataDirectory, { recursive: true, mode: 0o700 });
   const databasePath = join(input.configuration.dataDirectory, "metadata.sqlite");
   const journal = new LocalJournal({ path: databasePath });
   const kernelStore = new SQLiteSupervisionStore({ path: databasePath });
@@ -85,9 +93,23 @@ export async function createWorkerApplication(
     directory: join(input.configuration.dataDirectory, "evidence"),
     key: input.evidenceKey,
   });
+  const retention = new LocalRetention({
+    databasePath,
+    vault: evidenceVault,
+    limits: input.configuration.policy.retention ?? RetentionLimitsSchema.parse({}),
+    uploadsExpected: input.configuration.controlPlane !== undefined,
+  });
   const evaluationEvidence = new EvaluationEvidenceCollector();
   const mutablePolicyProvider = new MutablePolicyProvider(
     input.configuration.policy.constraint,
+    {
+      onExpired: (bundle) =>
+        input.onError?.(
+          new Error(
+            `Signed policy revision ${bundle.revision} expired at ${bundle.expiresAt} and could not be refreshed. Its denials and stricter limits stay in force. Its allowances, skill routes and cloud excerpts are suspended until a refresh succeeds.`,
+          ),
+        ),
+    },
   );
   const deterministicEvaluators: DeterministicEvaluator[] = [
     new CompletionGuardEvaluator(input.configuration.policy.completionGuards),
@@ -96,6 +118,7 @@ export async function createWorkerApplication(
         new CommandEvaluator({
           configuration: check,
           evidenceCollector: evaluationEvidence,
+          onError: input.onError,
         }),
     ),
   ];
@@ -132,16 +155,6 @@ export async function createWorkerApplication(
     },
   });
   const leaseAuthority = new ActivationLeaseAuthority({ key: input.evidenceKey });
-  const runtimeInstallations =
-    codexRuntimeVersion === undefined
-      ? []
-      : [
-          {
-            installationIdentity: input.configuration.runtimeInstallation,
-            adapterVersion: createAdapterVersion("0.1.0"),
-            capabilities: codexCapabilities(codexRuntimeVersion),
-          },
-        ];
   const supervisor = new WorkerSupervisor({
     journal,
     kernel,
@@ -149,7 +162,7 @@ export async function createWorkerApplication(
     evaluationEvidence,
     policyProvider,
     leaseAuthority,
-    runtimeInstallations: new StaticRuntimeInstallationRegistry(runtimeInstallations),
+    runtimeInstallations,
   });
   const server = createWorkerHttpServer({
     hookToken: input.configuration.hookToken,
@@ -170,6 +183,10 @@ export async function createWorkerApplication(
             vault: evidenceVault,
           }),
         }),
+    policyExpiredAt: () => {
+      const expired = mutablePolicyProvider.expiredBundle();
+      return expired === undefined ? undefined : new Date(expired.expiresAt);
+    },
     onError: input.onError,
   });
   const outbox =
@@ -179,6 +196,7 @@ export async function createWorkerApplication(
           endpoint: controlPlane.endpoint,
           deviceToken: controlPlane.deviceToken,
           journal,
+          onError: input.onError,
         });
   const policy =
     controlPlane === undefined ||
@@ -194,11 +212,12 @@ export async function createWorkerApplication(
           stateStore: journal,
           transitionApplier: kernel,
         });
+  let activeSweep: Promise<RetentionReport> | undefined;
   let preparation:
     | Promise<
         | { readonly kind: "not-configured" }
         | { readonly kind: "refreshed" }
-        | { readonly kind: "restored"; readonly reason: string }
+        | { readonly kind: "restored"; readonly reason: string; readonly expiredAt?: string }
       >
     | undefined;
 
@@ -219,12 +238,14 @@ export async function createWorkerApplication(
           return { kind: "refreshed" } as const;
         } catch (refreshError: unknown) {
           if (restored) {
+            const expired = mutablePolicyProvider.expiredBundle();
             return {
               kind: "restored",
               reason:
                 refreshError instanceof Error
                   ? refreshError.message
                   : "policy refresh failed",
+              ...(expired === undefined ? {} : { expiredAt: expired.expiresAt }),
             } as const;
           }
           throw new AggregateError(
@@ -236,15 +257,41 @@ export async function createWorkerApplication(
       return preparation;
     },
     async synchronize() {
-      const outboxRecords = await outbox?.flush();
-      const updatedPolicy = await policy?.refresh();
+      let outboxRecords = 0;
+      let uploadFailure: { readonly error: unknown } | undefined;
+      try {
+        outboxRecords = (await outbox?.flush()) ?? 0;
+      } catch (error: unknown) {
+        uploadFailure = { error };
+      }
+      // Revocations arrive through the policy, so a stuck upload must not hold them back.
+      let updatedPolicy;
+      try {
+        updatedPolicy = await policy?.refresh();
+      } catch (error: unknown) {
+        mutablePolicyProvider.expiredBundle();
+        if (uploadFailure === undefined) throw error;
+        throw new AggregateError(
+          [uploadFailure.error, error],
+          "Outbox upload and policy refresh both failed.",
+        );
+      }
+      if (uploadFailure !== undefined) throw uploadFailure.error;
       return {
-        outboxRecords: outboxRecords ?? 0,
+        outboxRecords,
         policyUpdated: updatedPolicy !== undefined,
       };
     },
+    applyRetention() {
+      activeSweep ??= retention.sweep().finally(() => {
+        activeSweep = undefined;
+      });
+      return activeSweep;
+    },
     async close() {
       await closeServer(server);
+      await activeSweep?.catch(() => undefined);
+      retention.close();
       journal.close();
       kernelStore.close();
     },

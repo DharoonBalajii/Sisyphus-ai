@@ -1,6 +1,7 @@
 import { mkdtemp } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { describe, expect, it } from "vitest";
 
 import {
@@ -180,6 +181,89 @@ describe("LocalJournal", () => {
       consumedAt: "2026-08-29T10:01:00.000Z",
     });
     journal.close();
+  });
+
+  it("migrates a database that allowed one lease per work item", async () => {
+    const directory = await mkdtemp(join(tmpdir(), "sisyphus-journal-"));
+    const path = join(directory, "worker.db");
+    const authority = new ActivationLeaseAuthority({ key: new Uint8Array(32).fill(9) });
+    const lease = (promptEventId: string, skillVersionId: string) =>
+      authority.issue({
+        promptEventId,
+        runtime: "codex",
+        runId: "run-1",
+        workItemId: "work-1",
+        skillVersionId,
+        issuedAt: "2026-08-29T10:00:00.000Z",
+        expiresAt: "2026-08-29T10:05:00.000Z",
+      });
+    const first = lease("prompt-1", "skill-1");
+    new LocalJournal({ path }).close();
+    const legacy = new DatabaseSync(path);
+    legacy.exec(`
+      DROP TABLE activation_leases;
+      CREATE TABLE activation_leases (
+        prompt_event_id TEXT PRIMARY KEY REFERENCES decisions(event_id),
+        activation_lease_digest TEXT NOT NULL UNIQUE,
+        run_id TEXT NOT NULL,
+        work_item_id TEXT NOT NULL,
+        skill_version_id TEXT NOT NULL,
+        issued_at TEXT NOT NULL,
+        expires_at TEXT NOT NULL,
+        consumed_at TEXT,
+        UNIQUE (run_id, work_item_id)
+      ) STRICT;
+      DROP INDEX decisions_by_age;
+      DROP INDEX decisions_by_evidence;
+      ALTER TABLE decisions DROP COLUMN evidence_removed_at;
+      INSERT INTO decisions VALUES (
+        'prompt-1', '${firstEnvelopeDigest}', '{}', 'handle', '${"b".repeat(64)}', 'outbox-1',
+        '2026-08-29T10:00:00.000Z'
+      );
+      INSERT INTO activation_leases VALUES (
+        'prompt-1', '${first.record.activationLeaseDigest}', 'run-1', 'work-1', 'skill-1',
+        '2026-08-29T10:00:00.000Z', '2026-08-29T10:05:00.000Z', '2026-08-29T10:01:00.000Z'
+      );
+    `);
+    legacy.close();
+
+    const journal = new LocalJournal({ path });
+    const workItem = { runId: "run-1", workItemId: "work-1" };
+    expect(journal.activationFor(workItem)).toMatchObject({ skillVersionId: "skill-1" });
+    const second = lease("prompt-2", "skill-2");
+    journal.recordDecision({
+      ...decisionRecord("prompt-2", { kind: "prompt-decision" }),
+      activationLease: second.record,
+    });
+    expect(journal.activationFor(workItem)).toMatchObject({ skillVersionId: "skill-1" });
+    journal.consumeActivationLease({
+      activationLeaseDigest: second.record.activationLeaseDigest,
+      skillVersionId: "skill-2",
+      consumedAt: "2026-08-29T10:02:00.000Z",
+    });
+    expect(journal.activationFor(workItem)).toMatchObject({ skillVersionId: "skill-2" });
+    journal.close();
+  });
+
+  it("drops uploaded records and retries rejected ones after a restart", async () => {
+    const directory = await mkdtemp(join(tmpdir(), "sisyphus-journal-"));
+    const path = join(directory, "worker.db");
+    const journal = new LocalJournal({ path });
+    const uploaded = journal.recordDecision(decisionRecord("event-uploaded", { kind: "allow" }));
+    const rejected = journal.recordDecision(decisionRecord("event-rejected", { kind: "allow" }));
+    journal.acknowledge(uploaded.outboxId);
+    journal.rejectOutboxRecord({ id: rejected.outboxId, reason: "HTTP 400" });
+    expect(journal.pendingOutbox()).toEqual([]);
+    journal.close();
+
+    const database = new DatabaseSync(path);
+    expect(database.prepare("SELECT id FROM outbox").all()).toEqual([
+      expect.objectContaining({ id: rejected.outboxId }),
+    ]);
+    database.close();
+    const restarted = new LocalJournal({ path });
+    expect(restarted.pendingOutbox().map((record) => record.eventId)).toEqual(["event-rejected"]);
+    restarted.close();
   });
 
   it("does not consume a forged, mismatched, or expired lease", async () => {

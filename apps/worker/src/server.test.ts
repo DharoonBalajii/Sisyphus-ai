@@ -1,4 +1,5 @@
 import { once } from "node:events";
+import { connect } from "node:net";
 
 import { afterEach, describe, expect, it, vi } from "vitest";
 
@@ -65,6 +66,25 @@ describe("worker HTTP server", () => {
     expect(response.status).toBe(200);
     expect(await response.json()).toEqual({ decision: { kind: "prompt-decision" } });
     expect(supervise).toHaveBeenCalledWith({ eventId: "event-1" });
+  });
+
+  it("reports an expired policy only while it is in use", async () => {
+    let expiredAt: Date | undefined = new Date("2026-01-02T00:00:00.000Z");
+    const endpoint = await endpointFor(
+      createWorkerHttpServer({
+        hookToken,
+        mcpToken,
+        supervisor: { supervise: vi.fn() },
+        mcpHandler: (_request, response) => response.writeHead(204).end(),
+        policyExpiredAt: () => expiredAt,
+      }),
+    );
+    const health = async () => (await fetch(new URL("/health", endpoint))).json();
+    const healthy = { status: "ok", service: "sisyphus-worker", version: "0.1.0" };
+
+    expect(await health()).toEqual({ ...healthy, policyExpiredAt: "2026-01-02T00:00:00.000Z" });
+    expiredAt = undefined;
+    expect(await health()).toEqual(healthy);
   });
 
   it("rejects malformed JSON at the boundary", async () => {
@@ -158,5 +178,41 @@ describe("worker HTTP server", () => {
     expect(accepted.headers.get("cache-control")).toBe("no-store");
     expect(await accepted.json()).toMatchObject({ evidence: "private local evidence" });
     expect(evidenceFor).toHaveBeenCalledTimes(1);
+  });
+
+  it("answers a request target that is not a URL and keeps running", async () => {
+    const endpoint = await endpointFor(
+      createWorkerHttpServer({
+        hookToken,
+        mcpToken,
+        supervisor: { supervise: vi.fn() },
+        mcpHandler: (_request, response) => response.writeHead(204).end(),
+      }),
+    );
+    const socket = connect(Number(endpoint.port), "127.0.0.1");
+    socket.end("GET // HTTP/1.1\r\nHost: worker\r\nConnection: close\r\n\r\n");
+    const chunks: Buffer[] = [];
+    for await (const chunk of socket) chunks.push(Buffer.from(chunk));
+
+    expect(Buffer.concat(chunks).toString("utf8")).toMatch(/^HTTP\/1\.1 400 /u);
+    expect((await fetch(new URL("/health", endpoint))).status).toBe(200);
+  });
+
+  it("reports an unexpected handler failure instead of crashing", async () => {
+    const onError = vi.fn();
+    const endpoint = await endpointFor(
+      createWorkerHttpServer({
+        hookToken,
+        mcpToken,
+        supervisor: { supervise: vi.fn() },
+        mcpHandler: () => {
+          throw new Error("handler failed");
+        },
+        onError,
+      }),
+    );
+
+    expect((await fetch(new URL("/mcp", endpoint))).status).toBe(500);
+    expect(onError).toHaveBeenCalledOnce();
   });
 });

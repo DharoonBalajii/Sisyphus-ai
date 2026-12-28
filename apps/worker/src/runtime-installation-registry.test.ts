@@ -1,11 +1,14 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import {
   createAdapterVersion,
   createRuntimeInstallationIdentity,
   type RuntimeCapabilitySnapshot,
 } from "@sisyphus/domain";
 
-import { StaticRuntimeInstallationRegistry } from "./runtime-installation-registry.js";
+import {
+  ProbedRuntimeInstallationRegistry,
+  StaticRuntimeInstallationRegistry,
+} from "./runtime-installation-registry.js";
 
 const capabilities: RuntimeCapabilitySnapshot = {
   runtime: "codex",
@@ -97,5 +100,39 @@ describe("StaticRuntimeInstallationRegistry", () => {
     expect(
       () => new StaticRuntimeInstallationRegistry([candidate, candidate]),
     ).toThrow("duplicate runtime installation");
+  });
+});
+
+describe("ProbedRuntimeInstallationRegistry", () => {
+  it("limits how often unknown versions start a new probe", async () => {
+    let now = 0;
+    const probe = vi.fn(async () => installation());
+    const registry = new ProbedRuntimeInstallationRegistry({ probe, now: () => now });
+
+    await Promise.all([registry.refresh(), registry.refresh()]);
+    await registry.refresh();
+    expect(probe).toHaveBeenCalledTimes(1);
+    now = 30_000;
+    await registry.refresh();
+    expect(probe).toHaveBeenCalledTimes(2);
+  });
+
+  it("keeps the last known runtime when a new probe fails", async () => {
+    const onError = vi.fn();
+    const probe = vi.fn(async () => installation());
+    const registry = new ProbedRuntimeInstallationRegistry({ probe, onError });
+    await registry.probe();
+    probe.mockRejectedValueOnce(new Error("codex is being replaced"));
+    await registry.refresh();
+
+    expect(onError).toHaveBeenCalledOnce();
+    expect(
+      registry.capabilitiesFor({
+        runtime: "codex",
+        runtimeVersion: "0.99.0",
+        adapterVersion: installation().adapterVersion,
+        installationIdentity: installation().installationIdentity,
+      }),
+    ).toBeDefined();
   });
 });

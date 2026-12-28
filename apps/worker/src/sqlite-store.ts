@@ -78,7 +78,9 @@ export class SQLiteSupervisionStore implements SupervisionStore {
 
   constructor(input: SQLiteSupervisionStoreInput) {
     this.#database = new DatabaseSync(input.path);
-    this.#database.exec("PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON;");
+    this.#database.exec(
+      "PRAGMA busy_timeout = 2000; PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON;",
+    );
     this.#database.exec(`
       CREATE TABLE IF NOT EXISTS kernel_decisions (
         event_id TEXT PRIMARY KEY,
@@ -121,7 +123,7 @@ export class SQLiteSupervisionStore implements SupervisionStore {
       this.#database.exec("COMMIT;");
       return result;
     } catch (error: unknown) {
-      this.#database.exec("ROLLBACK;");
+      if (this.#database.isTransaction) this.#database.exec("ROLLBACK;");
       throw error;
     }
   }

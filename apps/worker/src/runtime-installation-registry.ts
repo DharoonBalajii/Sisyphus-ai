@@ -32,6 +32,8 @@ export interface RuntimeInstallationRegistry {
   capabilitiesFor(
     identity: RuntimeInstallationLookup,
   ): RuntimeCapabilitySnapshot | undefined;
+  /** Looks again for installed runtimes after a lookup found nothing. */
+  refresh?(): Promise<void>;
 }
 
 function installationKey(identity: RuntimeInstallationLookup): string {
@@ -67,5 +69,55 @@ export class StaticRuntimeInstallationRegistry implements RuntimeInstallationReg
     identity: RuntimeInstallationLookup,
   ): RuntimeCapabilitySnapshot | undefined {
     return this.#installations.get(installationKey(identity));
+  }
+}
+
+const MINIMUM_PROBE_INTERVAL_MILLISECONDS = 30_000;
+
+interface ProbedRuntimeInstallationRegistryInput {
+  readonly probe: () => Promise<RegisteredRuntimeInstallation>;
+  readonly onError?: ((error: unknown) => void) | undefined;
+  readonly now?: (() => number) | undefined;
+}
+
+/**
+ * Registers the runtime version found on this device. The runtime can be installed or upgraded
+ * while the worker runs, so an unknown version triggers a new probe. The version an event claims
+ * is never registered on its own word.
+ */
+export class ProbedRuntimeInstallationRegistry implements RuntimeInstallationRegistry {
+  readonly #probe: () => Promise<RegisteredRuntimeInstallation>;
+  readonly #onError: (error: unknown) => void;
+  readonly #now: () => number;
+  #current = new StaticRuntimeInstallationRegistry([]);
+  #active: Promise<void> | undefined;
+  #nextProbeAt = Number.NEGATIVE_INFINITY;
+
+  constructor(input: ProbedRuntimeInstallationRegistryInput) {
+    this.#probe = input.probe;
+    this.#onError = input.onError ?? (() => undefined);
+    this.#now = input.now ?? (() => performance.now());
+  }
+
+  capabilitiesFor(
+    identity: RuntimeInstallationLookup,
+  ): RuntimeCapabilitySnapshot | undefined {
+    return this.#current.capabilitiesFor(identity);
+  }
+
+  async probe(): Promise<void> {
+    this.#current = new StaticRuntimeInstallationRegistry([await this.#probe()]);
+  }
+
+  refresh(): Promise<void> {
+    if (this.#active !== undefined) return this.#active;
+    if (this.#now() < this.#nextProbeAt) return Promise.resolve();
+    this.#nextProbeAt = this.#now() + MINIMUM_PROBE_INTERVAL_MILLISECONDS;
+    this.#active = this.probe()
+      .catch((error: unknown) => this.#onError(error))
+      .finally(() => {
+        this.#active = undefined;
+      });
+    return this.#active;
   }
 }
