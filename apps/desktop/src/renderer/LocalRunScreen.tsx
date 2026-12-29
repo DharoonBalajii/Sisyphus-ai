@@ -1,8 +1,11 @@
 import type { LocalAgent } from "@sisyphus/ui";
+import type { LocalRunAnswer } from "@sisyphus/ui/contracts";
 import React, { type FormEvent, useCallback, useEffect, useState } from "react";
 import type { EarlierRun, LocalRunInput, LocalRunState, LocalRunView } from "../local-run-view.js";
+import { PlanCard } from "./PlanCard.js";
 import {
   duration,
+  money,
   requirementLabel,
   reviewCommand,
   runHeadline,
@@ -10,6 +13,9 @@ import {
   verdictLabel,
   verdictTone,
 } from "./local-run-text.js";
+
+/** Windows has nothing that could keep a program inside one folder without a setup by an administrator. */
+const onWindows = navigator.userAgent.includes("Windows");
 
 function message(error: unknown): string {
   // Electron puts its own words in front of an error from the main process.
@@ -61,7 +67,12 @@ export function LocalRunScreen({ hidden, onBusy }: { hidden: boolean; onBusy: (b
           />
           <section className="local-run__progress" aria-live="polite">
             {view.run === null ? <Welcome /> : (
-              <RunProgress run={view.run} onStop={() => void update(() => window.sisyphusDesktop.stopLocalRun())} />
+              <RunProgress
+                run={view.run}
+                onAnswer={(answer) => update(() => window.sisyphusDesktop.answerLocalRun(answer))}
+                onResume={() => void update(() => window.sisyphusDesktop.resumeLocalRun())}
+                onStop={() => void update(() => window.sisyphusDesktop.stopLocalRun())}
+              />
             )}
             <EarlierRuns runs={view.earlier.filter((earlier) => earlier.id !== view.run?.id)} />
           </section>
@@ -88,6 +99,13 @@ function RunForm({ busy, problem, view, onChooseProject, onStart }: {
   const [parallelAgents, setParallelAgents] = useState(String(settings.parallelAgents));
   const [tokenLimit, setTokenLimit] = useState(settings.tokenLimit === null ? "" : String(settings.tokenLimit));
   const [skills, setSkills] = useState(settings.skills);
+  const [task, setTask] = useState<LocalRunInput["task"]>("request");
+  const [number, setNumber] = useState("");
+  const [costLimit, setCostLimit] = useState(settings.costLimit === null ? "" : String(settings.costLimit));
+  const [models, setModels] = useState(settings.models.join("\n"));
+  const [showPlan, setShowPlan] = useState(settings.showPlan);
+  const [isolate, setIsolate] = useState(settings.isolate);
+  const [pullRequest, setPullRequest] = useState(settings.pullRequest);
 
   const findAgents = useCallback(async () => {
     setAgents(undefined);
@@ -104,7 +122,8 @@ function RunForm({ busy, problem, view, onChooseProject, onStart }: {
   const installed = agents?.filter((agent) => agent.installed) ?? [];
   const missing = agents?.filter((agent) => !agent.installed) ?? [];
   const selected = installed.map(({ id }) => id).filter((id) => chosen === undefined || chosen.includes(id));
-  const ready = !busy && project !== null && selected.length > 0 && request.trim().length >= 3;
+  const ready = !busy && project !== null && selected.length > 0 &&
+    (task === "request" ? request.trim().length >= 3 : /^[1-9]\d{0,8}$/u.test(number.trim()));
 
   async function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
@@ -117,8 +136,18 @@ function RunForm({ busy, problem, view, onChooseProject, onStart }: {
       parallelAgents: Number(parallelAgents),
       tokenLimit: tokenLimit.trim() === "" ? null : Number(tokenLimit),
       skills,
+      task,
+      number: task === "request" ? null : Number(number),
+      costLimit: costLimit.trim() === "" ? null : Number(costLimit),
+      models: splitCommands(models),
+      showPlan,
+      isolate: isolate && !onWindows,
+      pullRequest,
     });
-    if (started) setRequest("");
+    if (started) {
+      setRequest("");
+      setNumber("");
+    }
   }
 
   return (
@@ -131,8 +160,27 @@ function RunForm({ busy, problem, view, onChooseProject, onStart }: {
           <small>{project?.path ?? "It has to be a Git repository with at least one commit."}</small>
         </button>
       </div>
+      <div className="local-run__pair">
+        <label className="local-run__field">
+          <span>Start from</span>
+          <select value={task} onChange={(event) => setTask(event.target.value as LocalRunInput["task"])}>
+            <option value="request">A description</option>
+            <option value="issue">A GitHub issue</option>
+            <option value="pull-request">A pull request to repair</option>
+          </select>
+        </label>
+        {task === "request" ? null : (
+          <label className="local-run__field">
+            <span>Number on GitHub</span>
+            <input min={1} placeholder="12" required step={1} type="number" value={number} onChange={(event) => setNumber(event.target.value)} />
+          </label>
+        )}
+      </div>
+      {task !== "pull-request" ? null : (
+        <small>Sisyphus fixes its failed checks and open comments, tests the result and pushes it to the pull request.</small>
+      )}
       <label className="local-run__field">
-        <span>What should be built?</span>
+        <span>{task === "request" ? "What should be built?" : "Anything to add?"}</span>
         <textarea
           maxLength={20_000}
           placeholder="Add a page that lists all orders and can filter them by date"
@@ -178,13 +226,17 @@ function RunForm({ busy, problem, view, onChooseProject, onStart }: {
       <label className="local-run__field">
         <span>Commands that must succeed</span>
         <textarea placeholder="npm test" rows={2} value={checks} onChange={(event) => setChecks(event.target.value)} />
-        <small>One per line. Without any, the result is reviewed but not tested.</small>
+        <small>One per line. “auto” finds the project’s own. Empty uses those of the last run that passed here.</small>
       </label>
       <details className="local-run__more">
         <summary>More options</summary>
         <label className="local-run__field">
           <span>Commands to run before the checks</span>
           <textarea placeholder="npm ci" rows={2} value={setup} onChange={(event) => setSetup(event.target.value)} />
+        </label>
+        <label className="local-run__field">
+          <span>Cost limit in dollars</span>
+          <input min={0.01} placeholder="None" step={0.01} type="number" value={costLimit} onChange={(event) => setCostLimit(event.target.value)} />
         </label>
         <div className="local-run__pair">
           <label className="local-run__field">
@@ -196,10 +248,31 @@ function RunForm({ busy, problem, view, onChooseProject, onStart }: {
             <input min={1_000} placeholder="None" step={1} type="number" value={tokenLimit} onChange={(event) => setTokenLimit(event.target.value)} />
           </label>
         </div>
+        <label className="local-run__field">
+          <span>Models</span>
+          <textarea placeholder="claude-code=haiku,sonnet" rows={2} value={models} onChange={(event) => setModels(event.target.value)} />
+          <small>One agent per line, cheapest model first. Easy work starts with the first one, and a failed attempt moves up.</small>
+        </label>
         <label className="local-run__choice">
           <input checked={skills} type="checkbox" onChange={(event) => setSkills(event.target.checked)} />
           <span>Give the agents matching skills</span>
         </label>
+        <label className="local-run__choice">
+          <input checked={showPlan} type="checkbox" onChange={(event) => setShowPlan(event.target.checked)} />
+          <span>Show me the plan before the work starts</span>
+        </label>
+        {onWindows ? null : (
+          <label className="local-run__choice">
+            <input checked={isolate} type="checkbox" onChange={(event) => setIsolate(event.target.checked)} />
+            <span>Keep agents and checks away from my other files</span>
+          </label>
+        )}
+        {task === "pull-request" ? null : (
+          <label className="local-run__choice">
+            <input checked={pullRequest} type="checkbox" onChange={(event) => setPullRequest(event.target.checked)} />
+            <span>Open a pull request on GitHub when it passed</span>
+          </label>
+        )}
       </details>
       {problem === undefined ? null : <p className="local-run__problem" role="alert">{problem}</p>}
       <button className="local-run__start" disabled={!ready} type="submit">{busy ? "A run is in progress" : "Start"}</button>
@@ -223,7 +296,12 @@ function Welcome() {
   );
 }
 
-function RunProgress({ run, onStop }: { run: LocalRunState; onStop: () => void }) {
+function RunProgress({ run, onAnswer, onResume, onStop }: {
+  run: LocalRunState;
+  onAnswer: (answer: LocalRunAnswer) => Promise<boolean>;
+  onResume: () => void;
+  onStop: () => void;
+}) {
   const seconds = run.result?.seconds ?? (Date.now() - Date.parse(run.startedAt)) / 1_000;
   const requirements = run.operation?.requirements ?? [];
   const problems = run.result === null || run.result.verdict === "passed" || run.result.verdict === "not-tested"
@@ -235,22 +313,38 @@ function RunProgress({ run, onStop }: { run: LocalRunState; onStop: () => void }
         <div className="local-run__headline">
           <div>
             <span className={`local-run__verdict local-run__verdict--${verdictTone(run)}`}>{runHeadline(run)}</span>
-            <small>{run.status === "finished" && run.result === null ? "" : duration(seconds)}</small>
+            <small>
+              {run.status === "finished" && run.result === null ? "" : duration(seconds)}
+              {run.result?.dollars == null || run.result.dollars === 0 ? "" : ` · ${money(run.result.dollars)}`}
+            </small>
           </div>
           {run.status === "finished" ? null : (
             <button className="local-run__stop" disabled={run.status === "stopping"} type="button" onClick={onStop}>
               {run.status === "stopping" ? "Stopping…" : "Stop"}
             </button>
           )}
+          {run.status === "finished" && run.result?.resumable === true ? (
+            <button className="local-run__stop" type="button" onClick={onResume}>Continue from here</button>
+          ) : null}
         </div>
         <h2>{run.request.length > 280 ? `${run.request.slice(0, 277)}…` : run.request}</h2>
         <small>{run.project}{run.agents.length === 0 ? "" : ` · ${run.agents.join(", ")}`}</small>
+        {run.checks === null ? null : (
+          <small>{run.checks.length === 0 ? "No command will test the result." : `Tested with ${run.checks.join(", ")}`}</small>
+        )}
         {run.problem === null ? null : <p className="local-run__problem" role="alert">{run.problem}</p>}
         {problems.map((item, index) => (
           <p className="local-run__problem" key={`${item.check}-${index}`}><strong>{item.check}:</strong> {item.detail}</p>
         ))}
+        {run.result?.publishingProblem == null ? null : (
+          <p className="local-run__problem" role="alert">The branch did not get to GitHub. {run.result.publishingProblem}</p>
+        )}
+        {run.result?.pullRequest == null ? null : <p>Pull request: <span className="local-run__address">{run.result.pullRequest}</span></p>}
         {run.result?.branch == null ? null : <Branch branch={run.result.branch} leftOut={run.result.leftOut} project={run.project} />}
       </div>
+      {run.plan === null ? null : (
+        <PlanCard key={JSON.stringify(run.plan)} plan={run.plan.plan} problem={run.plan.problem} onAnswer={onAnswer} />
+      )}
       {requirements.length === 0 ? null : (
         <div className="local-run__card">
           <h3>Packages</h3>

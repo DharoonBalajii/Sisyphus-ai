@@ -4,7 +4,7 @@ import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { basename, dirname } from "node:path";
 import { createInterface } from "node:readline";
-import { LocalAgentListSchema, LocalRunMessageSchema, type LocalAgent, type LocalRunMessage } from "@sisyphus/ui/contracts";
+import { LocalAgentListSchema, LocalRunMessageSchema, type LocalAgent, type LocalRunAnswer, type LocalRunMessage } from "@sisyphus/ui/contracts";
 import { z } from "zod";
 import {
   EarlierRunSchema,
@@ -94,15 +94,38 @@ export class LocalRuns {
     await this.#loaded;
     if (this.busy) throw new Error("A run is already in progress.");
     if (this.#project === null) throw new Error("Choose a project first.");
-    const { request, ...settings } = input;
+    const { request, task, number, ...settings } = input;
     this.#settings = settings;
+    const what = task === "issue" ? `Issue #${number}` : task === "pull-request" ? `Repair pull request #${number}` : "";
+    await this.#begin(this.#project, [what, request].filter(Boolean).join(": "), runArguments(this.#project, input));
+  }
+
+  /** Continues the last run from its plan and its finished work. */
+  public async resume(): Promise<void> {
+    await this.#loaded;
+    if (this.busy) throw new Error("A run is already in progress.");
+    const last = this.#run;
+    if (last?.result?.resumable !== true || last.operation === null) throw new Error("There is no run to continue.");
+    await this.#begin(last.project, last.request, ["resume", "--events", "--stop-with-input", `--repo=${last.project}`, "--", last.operation.id]);
+  }
+
+  /** The command checks the plan and asks again when it cannot be used. */
+  public answer(answer: LocalRunAnswer): void {
+    if (this.#run?.status !== "running" || this.#run.plan === null) throw new Error("No plan is waiting for an answer.");
+    this.#run.plan = null;
+    this.#child?.stdin?.write(`${JSON.stringify(answer)}\n`);
+  }
+
+  async #begin(project: string, request: string, args: readonly string[]): Promise<void> {
     const run: Changeable<LocalRunState> = {
       id: randomUUID(),
       request,
-      project: this.#project,
+      project,
       startedAt: new Date().toISOString(),
       status: "running",
       agents: [],
+      checks: null,
+      plan: null,
       operation: null,
       log: [],
       result: null,
@@ -110,7 +133,7 @@ export class LocalRuns {
     };
     // From here on a second call sees the run as busy.
     this.#run = run;
-    this.#ended = this.#follow(run, input);
+    this.#ended = this.#follow(run, args);
     await this.#save();
   }
 
@@ -118,6 +141,7 @@ export class LocalRuns {
   public stop(): void {
     if (this.#run?.status !== "running") return;
     this.#run.status = "stopping";
+    this.#run.plan = null;
     this.#child?.stdin?.end();
   }
 
@@ -126,11 +150,11 @@ export class LocalRuns {
     await this.#ended;
   }
 
-  async #follow(run: Changeable<LocalRunState>, input: LocalRunInput): Promise<void> {
+  async #follow(run: Changeable<LocalRunState>, args: readonly string[]): Promise<void> {
     let complaint = "";
     try {
       const command = await this.#command();
-      const child = this.#spawn(command, runArguments(run.project, input));
+      const child = this.#spawn(command, args);
       this.#child = child;
       // Stop can be pressed before the command has started.
       if (run.status !== "running") child.stdin?.end();
@@ -149,6 +173,7 @@ export class LocalRuns {
       run.problem = error instanceof Error ? error.message : "The run could not start.";
     }
     this.#child = undefined;
+    run.plan = null;
     run.status = "finished";
     const ended: EarlierRun = {
       id: run.id,
@@ -198,8 +223,9 @@ export class LocalRuns {
 
 function runArguments(project: string, input: LocalRunInput): readonly string[] {
   // "--name=value" keeps a value that starts with a dash from being read as an option.
+  const repairs = input.task === "pull-request";
   return [
-    "run",
+    repairs ? "repair" : "run",
     "--events",
     "--stop-with-input",
     `--repo=${project}`,
@@ -208,16 +234,28 @@ function runArguments(project: string, input: LocalRunInput): readonly string[] 
     ...input.checks.map((command) => `--verify=${command}`),
     `--max-parallel=${input.parallelAgents}`,
     ...(input.tokenLimit === null ? [] : [`--max-tokens=${input.tokenLimit}`]),
+    ...(input.costLimit === null ? [] : [`--max-cost=${input.costLimit}`]),
+    ...input.models.map((models) => `--model=${models}`),
+    ...(input.isolate ? ["--isolation=system"] : []),
     ...(input.skills ? [] : ["--no-skills"]),
+    // A repair follows from the failed checks and comments, so there is no plan to agree on.
+    ...(input.showPlan && !repairs ? ["--approve"] : []),
+    ...(input.pullRequest && !repairs ? ["--pull-request"] : []),
+    ...(input.task === "issue" ? [`--issue=${input.number}`] : []),
     "--",
-    input.request,
+    ...(repairs ? [String(input.number)] : []),
+    ...(input.request === "" ? [] : [input.request]),
   ];
 }
 
 function note(run: Changeable<LocalRunState>, line: string): void {
   const message = readMessage(line);
   if (message === undefined) return;
-  if (message.type === "started") run.agents = message.agents;
+  if (message.type === "started") {
+    run.agents = message.agents;
+    run.checks = message.verify;
+  }
+  if (message.type === "plan" && run.status === "running") run.plan = { plan: message.plan, problem: message.problem };
   if (message.type === "failed") run.problem = message.message;
   if (message.type === "progress") {
     run.operation = message.operation;
@@ -225,9 +263,9 @@ function note(run: Changeable<LocalRunState>, line: string): void {
       .slice(-maximumLogEntries);
   }
   if (message.type === "finished") {
-    const { verdict, seconds, tokens, branch, leftOut } = message;
-    run.operation = message.operation;
-    run.result = { verdict, seconds, tokens, branch, leftOut };
+    const { type: _type, operation, ...result } = message;
+    run.operation = operation;
+    run.result = result;
   }
 }
 

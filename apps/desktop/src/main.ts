@@ -31,6 +31,7 @@ import {
   EngineeringExecutionControlResponseSchema,
   EngineeringTaskSubmissionSchema,
   HostContextSchema,
+  LocalRunAnswerSchema,
   RestoreSkillRequestSchema,
   RestoreSkillResponseSchema,
   ResolveSkillImprovementProposalSchema,
@@ -874,6 +875,12 @@ ipcMain.handle(
   },
 );
 
+/** A laptop that falls asleep would cut the agents off from their service. */
+function stayAwake(): void {
+  const awake = powerSaveBlocker.start("prevent-app-suspension");
+  void localRuns.ended().then(() => powerSaveBlocker.stop(awake));
+}
+
 ipcMain.handle(desktopChannels.localRunView, (event: IpcMainInvokeEvent) => {
   assertDesktopSender(event);
   assertDesktopAuthenticated();
@@ -907,9 +914,20 @@ ipcMain.handle(desktopChannels.localRunStart, async (event: IpcMainInvokeEvent, 
   assertDesktopSender(event);
   assertDesktopAuthenticated();
   await localRuns.start(LocalRunInputSchema.parse(input));
-  // A laptop that falls asleep would cut the agents off from their service.
-  const awake = powerSaveBlocker.start("prevent-app-suspension");
-  void localRuns.ended().then(() => powerSaveBlocker.stop(awake));
+  stayAwake();
+  return localRuns.view();
+});
+ipcMain.handle(desktopChannels.localRunResume, async (event: IpcMainInvokeEvent) => {
+  assertDesktopSender(event);
+  assertDesktopAuthenticated();
+  await localRuns.resume();
+  stayAwake();
+  return localRuns.view();
+});
+ipcMain.handle(desktopChannels.localRunAnswer, (event: IpcMainInvokeEvent, answer: unknown) => {
+  assertDesktopSender(event);
+  assertDesktopAuthenticated();
+  localRuns.answer(LocalRunAnswerSchema.parse(answer));
   return localRuns.view();
 });
 ipcMain.handle(desktopChannels.localRunStop, (event: IpcMainInvokeEvent) => {

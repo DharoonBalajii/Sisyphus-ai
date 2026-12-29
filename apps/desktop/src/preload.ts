@@ -10,6 +10,7 @@ import {
   EngineeringTaskSubmissionSchema,
   HostContextSchema,
   LocalAgentSchema,
+  LocalRunAnswerSchema,
   RestoreSkillRequestSchema,
   RestoreSkillResponseSchema,
   SkillRegistryDetailResponseSchema,
@@ -21,6 +22,7 @@ import {
   type DashboardSnapshot,
   type EngineeringTaskSubmission,
   type LocalAgent,
+  type LocalRunAnswer,
   type RestoreSkillRequest,
   type RestoreSkillResponse,
 } from "@sisyphus/ui/contracts";
@@ -70,6 +72,8 @@ export interface SisyphusDesktopApi {
   chooseLocalProject(): Promise<LocalRunView>;
   startLocalRun(input: LocalRunInput): Promise<LocalRunView>;
   stopLocalRun(): Promise<LocalRunView>;
+  answerLocalRun(answer: LocalRunAnswer): Promise<LocalRunView>;
+  resumeLocalRun(): Promise<LocalRunView>;
 }
 
 const desktopApi: SisyphusDesktopApi = {
@@ -194,6 +198,12 @@ const desktopApi: SisyphusDesktopApi = {
   },
   async stopLocalRun() {
     return LocalRunViewSchema.parse(await ipcRenderer.invoke(desktopChannels.localRunStop));
+  },
+  async answerLocalRun(answer) {
+    return LocalRunViewSchema.parse(await ipcRenderer.invoke(desktopChannels.localRunAnswer, LocalRunAnswerSchema.parse(answer)));
+  },
+  async resumeLocalRun() {
+    return LocalRunViewSchema.parse(await ipcRenderer.invoke(desktopChannels.localRunResume));
   },
 };
 

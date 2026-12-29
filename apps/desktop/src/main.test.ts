@@ -35,6 +35,7 @@ vi.mock("./local-runs.js", () => ({
     get busy() { return electron.run.busy; }
     start = electron.run.start;
     stop = electron.run.stop;
+    resume = electron.run.start;
     ended = () => electron.run.ended;
     view = async () => ({ project: null, settings: {}, run: null, earlier: [] });
   },
@@ -198,6 +199,8 @@ describe("desktop main process", () => {
     expect(electron.awake.size).toBe(1);
     electron.run.end();
     await vi.waitFor(() => expect(electron.awake.size).toBe(0));
+    await expect(invoke(desktopChannels.localRunStart, { ...settings, request: "", task: "issue" })).rejects.toThrow();
+    await expect(invoke(desktopChannels.localRunAnswer, { type: "maybe" })).rejects.toThrow();
   });
 
   it("opens the window and handles quitting before the worker is healthy", async () => {
