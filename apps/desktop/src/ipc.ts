@@ -26,6 +26,8 @@ export const desktopChannels = {
   localRunChooseProject: "sisyphus:local-run-choose-project",
   localRunStart: "sisyphus:local-run-start",
   localRunStop: "sisyphus:local-run-stop",
+  localRunAnswer: "sisyphus:local-run-answer",
+  localRunResume: "sisyphus:local-run-resume",
 } satisfies Record<string, string>;
 
 export const DesktopLoginCredentialsSchema = z

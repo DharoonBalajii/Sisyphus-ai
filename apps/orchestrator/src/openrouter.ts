@@ -1,6 +1,6 @@
 import { AgentPatchProposalSchema, type EngineeringModelTier } from "@sisyphus/domain";
 import { z } from "zod";
-import { AgentInfrastructureError, costOf, type InfrastructureFailureReason, withCost } from "./failures.js";
+import { addSpend, AgentInfrastructureError, costOf, type InfrastructureFailureReason, type Spend, withCost } from "./failures.js";
 import { compactSkills } from "./skill-context.js";
 import type {
   PlanInput,
@@ -45,6 +45,7 @@ const ChatResponseSchema = z
       .object({
         prompt_tokens: z.number().int().nonnegative().optional(),
         completion_tokens: z.number().int().nonnegative().optional(),
+        cost: z.number().nonnegative().nullish(),
       })
       .passthrough()
       .optional(),
@@ -102,7 +103,7 @@ export class OpenRouterClient implements SpecialistClient {
       ? input.request
       : JSON.stringify({ request: input.request, projectSnapshot: input.projectContext });
     let finalFailure: unknown;
-    let tokens = 0;
+    let spend: Spend = {};
     for (let attempt = 1; attempt <= 3; attempt += 1) {
       const useFallbackModel =
         attempt === 3 && hasTierPlanFallback({ policy: this.tierPolicy, modelTier: input.modelTier });
@@ -124,17 +125,17 @@ export class OpenRouterClient implements SpecialistClient {
             : `Original request:\n${user}\n\nReturn a corrected workforce plan that satisfies the validation feedback.`,
           signal: input.signal,
         });
-        tokens += response.tokens ?? 0;
+        spend = addSpend(spend, response.spend);
         const plan = parseWorkforcePlan({
           content: parseJsonDocument(response.content),
           maxAgents: this.maxAgents,
           project: input.project,
         });
-        return { plan, model, tokens };
+        return { plan, model, tokens: spend.tokens, dollars: spend.dollars };
       } catch (error: unknown) {
         // A provider outage says nothing about the plan, so it must not use up a correction.
-        if (error instanceof AgentInfrastructureError || input.signal?.aborted) throw withCost(error, tokens);
-        tokens += costOf(error);
+        if (error instanceof AgentInfrastructureError || input.signal?.aborted) throw withCost(error, spend);
+        spend = addSpend(spend, costOf(error));
         finalFailure = error;
         if (error instanceof WorkforceShapeError && input.project === "generated") {
           const policyFallback = fallbackPlanForSimpleWebRequest(input.request, this.maxAgents);
@@ -146,14 +147,15 @@ export class OpenRouterClient implements SpecialistClient {
                 modelTier: input.modelTier,
                 retry: false,
               }),
-              tokens,
+              tokens: spend.tokens,
+              dollars: spend.dollars,
             };
           }
         }
       }
     }
     const detail = finalFailure instanceof Error ? finalFailure.message.slice(0, 300) : "invalid planner output";
-    throw withCost(new Error(`The Sisyphus planner exhausted three structured-response attempts: ${detail}`), tokens);
+    throw withCost(new Error(`The Sisyphus planner exhausted three structured-response attempts: ${detail}`), spend);
   }
 
   public async proposePatch(input: ProposalInput): Promise<ProposalResult> {
@@ -224,10 +226,11 @@ export class OpenRouterClient implements SpecialistClient {
       return {
         proposal: AgentPatchProposalSchema.parse(parseJsonDocument(response.content)),
         model,
-        tokens: response.tokens,
+        tokens: response.spend.tokens,
+        dollars: response.spend.dollars,
       };
     } catch (error: unknown) {
-      throw withCost(error, response.tokens);
+      throw withCost(error, response.spend);
     }
   }
 
@@ -237,7 +240,7 @@ export class OpenRouterClient implements SpecialistClient {
     system: string;
     user: string;
     signal: AbortSignal | undefined;
-  }): Promise<{ content: string; tokens: number | undefined }> {
+  }): Promise<{ content: string; spend: Spend }> {
     const timeout = AbortSignal.timeout(requestTimeoutMs);
     let response: Response;
     let payload: unknown;
@@ -290,15 +293,16 @@ export class OpenRouterClient implements SpecialistClient {
       usage?.prompt_tokens === undefined || usage.completion_tokens === undefined
         ? undefined
         : usage.prompt_tokens + usage.completion_tokens;
+    const spend: Spend = { tokens, dollars: usage?.cost ?? undefined };
     const first = completion.choices[0];
-    if (first === undefined) throw withCost(new Error("OpenRouter returned no completion choice."), tokens);
+    if (first === undefined) throw withCost(new Error("OpenRouter returned no completion choice."), spend);
     if (first.finish_reason === "length") {
       throw withCost(
         new Error(`The answer was cut off at ${input.maxTokens} tokens. Return fewer or smaller files for this requirement.`),
-        tokens,
+        spend,
       );
     }
-    return { content: first.message.content, tokens };
+    return { content: first.message.content, spend };
   }
 }
 

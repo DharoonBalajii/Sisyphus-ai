@@ -4,7 +4,10 @@ import SwiftUI
 
 struct RunView: View {
     let run: Run
+    let canContinue: Bool
     let onStop: () -> Void
+    let onContinue: () -> Void
+    let onAnswer: (Plan?) -> Void
     @ViewState private var copied = false
 
     var body: some View {
@@ -23,6 +26,12 @@ struct RunView: View {
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
+                if let checks = run.checks {
+                    LabeledContent("Tested with", value: checks.isEmpty ? "No command" : checks.joined(separator: ", "))
+                }
+                if let problem = run.result?.publishingProblem {
+                    Text("The branch did not get to GitHub. \(problem)").foregroundStyle(.red).textSelection(.enabled)
+                }
                 if let problem = run.problem {
                     Text(problem).foregroundStyle(.red).textSelection(.enabled)
                 }
@@ -30,11 +39,18 @@ struct RunView: View {
                     LabeledContent(problem.check) { Text(problem.detail).textSelection(.enabled) }
                 }
             }
+            if let pending = run.pendingPlan {
+                PlanSections(pending: pending, onAnswer: onAnswer).id(pending.problem)
+            }
             if let result = run.result, let branch = result.branch {
                 Section("Result") {
                     LabeledContent("Branch") { Text(branch).textSelection(.enabled) }
                     if !result.leftOut.isEmpty { LabeledContent("Left out", value: result.leftOut.joined(separator: ", ")) }
                     if result.tokens > 0 { LabeledContent("Tokens reported", value: result.tokens.formatted()) }
+                    if let dollars = result.dollars, dollars > 0 { LabeledContent("Cost", value: dollars.formatted(.currency(code: "USD"))) }
+                    if let page = result.pullRequest.flatMap(URL.init(string:)), page.scheme == "https" {
+                        LabeledContent("Pull request") { Link(page.absoluteString, destination: page) }
+                    }
                     if let command = run.reviewCommand {
                         Button(copied ? "Copied" : "Copy the Command That Shows It") {
                             NSPasteboard.general.clearContents()
@@ -72,6 +88,12 @@ struct RunView: View {
                         .labelStyle(.titleAndIcon)
                         .disabled(run.phase == .stopping)
                 } else {
+                    if run.canContinue {
+                        Button("Continue", systemImage: "play.fill", action: onContinue)
+                            .labelStyle(.titleAndIcon)
+                            .disabled(!canContinue)
+                            .help("Continue from the finished work")
+                    }
                     Button("Show Project", systemImage: "folder") { NSWorkspace.shared.activateFileViewerSelecting([run.project]) }
                 }
             }

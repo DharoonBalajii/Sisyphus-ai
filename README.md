@@ -25,6 +25,7 @@ The Codex integration is the v1 enforcement path. Claude Code, Cursor, and OpenC
 | `plugins/sisyphus-codex` | Installable Codex lifecycle-hook bundle |
 | `skills` | Skill library and registry, with the license of each source |
 | `benchmarks/orchestrators` | Repeatable comparison with another orchestrator |
+| `benchmarks/real-agents` | Small tasks for a real coding agent, graded with tests it has not seen |
 
 For the decision path and trust boundaries, see [Architecture](docs/architecture.md). For the design tradeoffs, see [Design rationale](docs/design-rationale.md).
 
@@ -44,8 +45,9 @@ pnpm verify
 ```
 
 `pnpm verify` checks runtime boundaries, strict TypeScript compilation, tests,
-production builds, an unpacked Electron release, and the authenticated worker bundled
-inside that release. The live PostgreSQL isolation suite runs when
+production builds, an unpacked Electron release, the authenticated worker bundled
+inside that release, and one complete run in the packaged app. GitHub runs the same checks
+for every pull request, and installs and starts the Windows app when it could have changed. The live PostgreSQL isolation suite runs when
 `SISYPHUS_TEST_DATABASE_URL` points to a disposable test database; otherwise that one
 test is reported as skipped. A skipped live suite does not verify a deployment's
 migration head, grants, role separation, or row-level security policies. Run the live
@@ -61,7 +63,15 @@ pnpm sisyphus connections
 pnpm sisyphus run --repo ../my-project --verify "npm test" "Add rate limiting to the public API"
 ```
 
-`connections` shows which agents are installed. `run` tells you the name of the branch with the result. Your working tree and your current branch stay as they are.
+`connections` shows which agents are installed. `run` shows you the plan first: start it, edit it, or decline it. At the end it tells you the name of the branch with the result. Your working tree and your current branch stay as they are.
+
+| Command | What it does |
+|---|---|
+| `sisyphus run "request"` | Plans the request, builds it, reviews it, tests it, and adds the result as a new branch |
+| `sisyphus run --issue 12 --pull-request` | Does the same for a GitHub issue, then pushes the branch and opens a pull request |
+| `sisyphus repair 34` | Fixes the failed checks and open comments of a pull request, tests the result, and pushes it there. `--watch` waits for the new checks and repeats this up to three times |
+| `sisyphus runs`, `sisyphus resume` | Lists runs that did not pass, and continues one with its plan and its finished work |
+| `sisyphus memory` | Shows, or deletes with `--clear`, what Sisyphus has learned about this project and about your agents |
 
 | Connection | Command it uses | Checked against |
 |---|---|---|
@@ -82,7 +92,15 @@ What happens during a run:
 5. Failed output goes to the agents whose files it names. If it names nobody, up to three agents look at it in turn. Each agent has three attempts. A provider outage does not use one up.
 6. If one package still fails, Sisyphus leaves it out, tests the rest, and delivers the part that passes on a branch that ends in `-needs-attention`.
 
-The exit code is 0 only when the whole request passed. Without `--verify`, the result is reviewed but not tested, and Sisyphus says so. `--max-tokens` starts no further agent once the limit is reached, and keeps the work that is already done. Agents and your own check commands run with your user account, so use repositories that you trust.
+The exit code is 0 only when the whole request passed. Without any check, the result is reviewed but not tested, and Sisyphus says so. `--verify auto` finds the project's own test command.
+
+**Cost.** `--max-cost 1.50` starts no further agent once the work has cost that much, and keeps the work that is already done. `--max-tokens` does the same with tokens. A cost limit needs agents that report their cost, or a price in `SISYPHUS_AGENT_PRICES`; with any other agent Sisyphus refuses the limit instead of pretending to keep it. `--model claude-code=haiku,sonnet` names models from the cheapest to the strongest: easy packages start with the first one, and a failed attempt moves up to the next.
+
+**What it learns.** Sisyphus keeps the result of every attempt, so agents that did a kind of work well come first the next time, and a skill that keeps failing is left out for a while. It also remembers the checks of the last run that passed, notes that agents leave for the next one, and problems that came back. All of this stays in `~/.sisyphus` on your computer. `--no-memory` turns it off for one run.
+
+**Isolation.** Agents and check commands run with your user account, so use repositories that you trust. `--isolation system` limits them with the sandbox of macOS, or with bubblewrap on Linux: they can change only their own copy of the project and package caches, they cannot read your documents, keys, browser data or your own copy of the project, and the checks have no internet. It has three limits. Codex and Antigravity use their own sandbox instead, which protects less. An agent whose sign-in is in the macOS keychain can open the keychain; a sign-in through a variable such as `CLAUDE_CODE_OAUTH_TOKEN` avoids that. Windows has nothing comparable, so the option ends with an error there.
+
+**GitHub.** Issues and pull requests go through your own `gh` command. Text from GitHub can be written by anyone, so comments count only from people who can push to the repository, an issue from anyone else needs your approval of the plan or `--yes`, and agents get the text marked as a description, not as instructions. Before it opens a pull request, Sisyphus checks that this would not publish other commits of yours. A result that no command has tested arrives as a draft.
 
 To run requests from the dashboard instead, set `SISYPHUS_AGENT_CONNECTIONS` and `SISYPHUS_TARGET_REPOSITORY` for the orchestrator. All settings are in [.env.example](.env.example).
 
@@ -95,6 +113,8 @@ Both apps start the same `sisyphus` command, so a run behaves the same as in the
 | Electron | macOS | Git and a coding agent | `pnpm --filter @sisyphus/desktop package:mac` | `apps/desktop/release/*.dmg` |
 | Electron | Windows, x64 | Git and a coding agent | `pnpm --filter @sisyphus/desktop package:win` | `apps/desktop/release/*.exe` |
 | Swift | macOS 14 or newer | Git, a coding agent, and Node.js 22 or newer | `pnpm macos:build` | `apps/macos/build/Sisyphus for Mac.app` |
+
+The apps show the plan before the work starts, and let you change it. They can also start from an issue, repair a pull request, limit the cost, and continue a run that did not finish.
 
 The Electron app also has the team dashboard on its second tab. It needs a control plane; see [Run the local stack](#run-the-local-stack).
 
@@ -112,6 +132,16 @@ Neither app is signed with a paid developer certificate. On a computer other tha
 | Agent calls, all scenarios | 59 | 53 |
 
 Bernstein needs fewer agent calls, because one agent gets several packages. The agents are simulated and work two seconds on a package, which makes fixed waiting times look large, and the scenarios were written for Sisyphus. The benchmark page has the method and the limits.
+
+A [second test](benchmarks/real-agents/README.md) gives 15 programming tasks to a real agent, Claude Code with Haiku, and grades the results with hidden tests. Each task fits one agent:
+
+| | Through Sisyphus | Claude Code alone |
+|---|---|---|
+| Results that pass the hidden tests | 42 of 45 | 45 of 45 |
+| Median time | 59 s | 26 s |
+| Average cost | 2.4 cents | 1.2 cents |
+
+So give a task that fits one agent to one agent. Sisyphus is meant for work with several large parts, for several different agents in one run, and for work that has to be reviewed, tested, and delivered as a branch or pull request without you. The test does not measure how much it helps there.
 
 ### Skills
 

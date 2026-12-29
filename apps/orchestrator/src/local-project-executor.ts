@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
-import { agentEnvironment, runProcess } from "./connections/process-runner.js";
+import { agentEnvironment, runProcess, type ProcessResult } from "./connections/process-runner.js";
+import type { Command, SystemIsolation } from "./isolation.js";
 import { AgentInfrastructureError } from "./failures.js";
 import {
   ExecutionResultSchema,
@@ -17,6 +18,8 @@ export interface LocalProjectOptions {
   readonly verify: readonly string[];
   readonly environment: NodeJS.ProcessEnv;
   readonly environmentPassthrough: readonly string[];
+  /** The commands run code that agents wrote. This keeps it inside the merged copy. */
+  readonly isolation?: SystemIsolation | undefined;
 }
 
 const commandTimeoutMs = 15 * 60_000;
@@ -68,15 +71,27 @@ export class LocalProjectExecutor implements ProjectExecutor {
     const environment = agentEnvironment(this.options.environment, this.options.environmentPassthrough);
     const startedAt = Date.now();
     try {
-      const result = await runProcess({
+      const confined: Command = {
         executable: windows ? environment.ComSpec ?? "cmd.exe" : "/bin/sh",
         arguments: windows ? ["/d", "/s", "/c", command] : ["-c", command],
-        cwd: input.workspace,
         environment: { ...environment, CI: "1" },
+      };
+      const start = (inside: Command): Promise<ProcessResult> => runProcess({
+        ...inside,
+        cwd: input.workspace,
         timeoutMs: commandTimeoutMs,
         stallTimeoutMs: 0,
         signal: input.signal,
       });
+      const { isolation } = this.options;
+      const result = await (isolation === undefined
+        ? start(confined)
+        : isolation.confine(confined, {
+            directory: input.workspace,
+            // Packages come from the internet. A check has no reason to talk to anyone.
+            network: name === "setup",
+            closed: [this.options.repository],
+          }, start));
       return {
         name,
         status: result.exitCode === 0 ? "passed" : "failed",

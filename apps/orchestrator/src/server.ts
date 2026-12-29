@@ -1,9 +1,13 @@
 import { parseOrchestratorConfiguration } from "./config.js";
 import { abortableDelay } from "./failures.js";
+import { SystemIsolation } from "./isolation.js";
 import { EngineeringOrchestrator } from "./orchestrator.js";
 
 const configuration = parseOrchestratorConfiguration(process.env);
-const orchestrator = new EngineeringOrchestrator(configuration);
+const orchestrator = new EngineeringOrchestrator(
+  configuration,
+  configuration.isolation === "system" ? await SystemIsolation.open() : undefined,
+);
 
 const idle = new AbortController();
 const running = new AbortController();

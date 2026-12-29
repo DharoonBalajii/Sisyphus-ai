@@ -1,6 +1,8 @@
 export interface AgentAnswer {
   readonly text: string;
   readonly tokens: number | undefined;
+  /** What the CLI says the run cost. With a subscription this is the price the API would have asked. */
+  readonly dollars?: number | undefined;
   /** Set when the CLI reported that the run itself failed, even if it exited with zero. */
   readonly failure?: string | undefined;
   /** The failure may repeat what the agent said, so its words prove nothing about the provider. */
@@ -31,6 +33,7 @@ export function readClaudeStream(stdout: string): AgentAnswer {
     text: answer,
     // Cache reads cost a tenth of the price, but they do count towards usage limits.
     tokens: sum(usage, ["input_tokens", "cache_creation_input_tokens", "cache_read_input_tokens", "output_tokens"]),
+    ...dollarsOf(result.total_cost_usd),
     ...(result.is_error === true || (typeof result.subtype === "string" && result.subtype !== "success")
       ? { failure: stringOf(result.result) || errorText(result.error) || errorText(firstOf(result.errors)) || `The run ended with ${String(result.subtype)}.` }
       : {}),
@@ -102,6 +105,7 @@ export function readGeminiStream(stdout: string): AgentAnswer {
 export function readOpenCodeStream(stdout: string): AgentAnswer {
   let text = "";
   let tokens: number | undefined;
+  let dollars: number | undefined;
   let failure: string | undefined;
   let events = 0;
   for (const line of jsonLines(stdout)) {
@@ -115,11 +119,18 @@ export function readOpenCodeStream(stdout: string): AgentAnswer {
       const usage = objectOf(part?.tokens);
       tokens = add(tokens, sum(usage, ["input", "output", "reasoning"]));
       tokens = add(tokens, sum(objectOf(usage?.cache), ["read", "write"]));
+      dollars = add(dollars, numberOf(part?.cost));
     }
     if (line.type === "error") failure = errorText(line.error) ?? "The run failed.";
   }
   if (events === 0) return incomplete(stdout, "");
-  return { text, tokens, ...(failure === undefined ? {} : { failure }) };
+  // It prints zero for a model whose price it does not know, which is not the same as free.
+  return { text, tokens, ...dollarsOf(dollars || undefined), ...(failure === undefined ? {} : { failure }) };
+}
+
+function dollarsOf(value: unknown): Pick<AgentAnswer, "dollars"> {
+  const dollars = numberOf(value);
+  return dollars === undefined ? {} : { dollars };
 }
 
 function* jsonLines(stdout: string): Generator<JsonObject> {

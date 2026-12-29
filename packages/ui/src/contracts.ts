@@ -1,5 +1,6 @@
 import {
   EngineeringModelTierSchema,
+  SpecialistRoleSchema,
   type EngineeringModelTier,
 } from "@sisyphus/domain";
 import { z } from "zod";
@@ -697,9 +698,48 @@ export const LocalAgentListSchema = z.object({ agents: z.array(LocalAgentSchema)
 export const LocalRunVerdictSchema = z.enum(["passed", "not-tested", "needs-attention", "stopped"]);
 export type LocalRunVerdict = z.infer<typeof LocalRunVerdictSchema>;
 
+/** Who does what, before any work has started. An agent writes it, and the operator may change it. */
+export const WorkforcePlanSchema = z
+  .object({
+    specification: z.string().trim().min(1).max(4_000),
+    requirements: z
+      .array(
+        z
+          .object({
+            id: z.string().trim().regex(/^REQ-[0-9]{2,3}$/u),
+            title: z.string().trim().min(1).max(240),
+            acceptanceCriteria: z.array(z.string().trim().min(1).max(500)).min(1).max(12),
+            specialistRole: SpecialistRoleSchema,
+            dependsOn: z.array(z.string().trim().regex(/^REQ-[0-9]{2,3}$/u)).max(11).optional(),
+            difficulty: z.enum(["easy", "normal", "hard"]).optional(),
+          })
+          .strict(),
+      )
+      .min(1)
+      .max(12),
+  })
+  .strict();
+export type WorkforcePlan = z.infer<typeof WorkforcePlanSchema>;
+
 /** What "sisyphus run --events" prints: one JSON object per line. The Swift app reads the same lines. */
 export const LocalRunMessageSchema = z.discriminatedUnion("type", [
-  z.object({ type: z.literal("started"), agents: z.array(z.string().min(1)).min(1) }).strict(),
+  z
+    .object({
+      type: z.literal("started"),
+      agents: z.array(z.string().min(1)).min(1),
+      /** The commands that will test the result. They can come from an earlier run. */
+      verify: z.array(z.string().min(1)),
+    })
+    .strict(),
+  /** Only with --approve. The run waits for one LocalRunAnswer line on its standard input. */
+  z
+    .object({
+      type: z.literal("plan"),
+      plan: WorkforcePlanSchema,
+      /** Why the last answer could not be used. */
+      problem: z.string().min(1).nullable(),
+    })
+    .strict(),
   z
     .object({
       type: z.literal("progress"),
@@ -713,15 +753,75 @@ export const LocalRunMessageSchema = z.discriminatedUnion("type", [
       verdict: LocalRunVerdictSchema,
       seconds: z.number().nonnegative(),
       tokens: z.number().int().nonnegative(),
+      /** Null when an agent did not report what it cost. */
+      dollars: z.number().nonnegative().nullable(),
       branch: z.string().min(1).nullable(),
       /** Requirements that the branch does not contain. */
       leftOut: z.array(z.string().min(1)),
+      /** "sisyphus resume" with the id of the operation continues from the finished work. */
+      resumable: z.boolean(),
+      pullRequest: z.string().url().nullable(),
+      /** Why a result that passed did not get to GitHub. The branch is still here. */
+      publishingProblem: z.string().min(1).nullable(),
       operation: EngineeringOperationSummarySchema,
     })
     .strict(),
   z.object({ type: z.literal("failed"), message: z.string().min(1) }).strict(),
 ]);
 export type LocalRunMessage = z.infer<typeof LocalRunMessageSchema>;
+
+export const LocalRunAnswerSchema = z.discriminatedUnion("type", [
+  /** The plan may differ from the one that was shown, so it is checked again. */
+  z.object({ type: z.literal("start"), plan: z.unknown() }).strict(),
+  z.object({ type: z.literal("decline") }).strict(),
+]);
+export type LocalRunAnswer = z.infer<typeof LocalRunAnswerSchema>;
+
+/** What "sisyphus runs --json" prints: runs that did not pass and can be continued. */
+export const LocalSavedRunListSchema = z
+  .object({
+    runs: z.array(
+      z
+        .object({
+          id: z.string().min(1),
+          request: z.string().min(1),
+          repository: z.string().min(1),
+          savedAt: z.string().datetime(),
+          finished: z.number().int().nonnegative(),
+          total: z.number().int().positive(),
+          active: z.boolean(),
+        })
+        .strict(),
+    ),
+  })
+  .strict();
+export type LocalSavedRun = z.infer<typeof LocalSavedRunListSchema>["runs"][number];
+
+const LocalChecksSchema = z.object({ setup: z.array(z.string()), verify: z.array(z.string()) }).strict();
+/** What "sisyphus memory --json" prints about one project. */
+export const LocalMemorySchema = z
+  .object({
+    repository: z.string().min(1),
+    /** The checks that the last passed result used. */
+    checks: LocalChecksSchema,
+    /** The project's own test command, when its files name one. */
+    detected: LocalChecksSchema.nullable(),
+    notes: z.array(z.string()),
+    problems: z.array(z.string()),
+    /** From every project, because it says something about the agent. */
+    agents: z.array(
+      z
+        .object({
+          model: z.string().min(1),
+          kind: z.string().min(1),
+          passed: z.number().int().nonnegative(),
+          failed: z.number().int().nonnegative(),
+        })
+        .strict(),
+    ),
+  })
+  .strict();
+export type LocalMemory = z.infer<typeof LocalMemorySchema>;
 
 export const CreateEngineeringTaskResponseSchema = z
   .object({ operation: EngineeringOperationSummarySchema })

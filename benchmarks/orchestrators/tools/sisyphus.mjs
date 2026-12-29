@@ -35,7 +35,7 @@ export const sisyphus = {
   },
   command({ directory, repository, scenario }) {
     return [process.execPath, [
-      cli, "run", "--json", "--repo", repository, "--agent", "bench", "--plan", join(directory, "plan.json"),
+      cli, "run", "--json", "--no-memory", "--repo", repository, "--agent", "bench", "--plan", join(directory, "plan.json"),
       "--verify", verifyCommand, "--max-parallel", String(parallelAgents), scenario.title,
     ]];
   },

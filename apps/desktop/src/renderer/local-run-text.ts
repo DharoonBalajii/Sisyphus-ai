@@ -21,6 +21,7 @@ export function verdictLabel(verdict: EarlierRun["verdict"]): string {
 
 export function runHeadline(run: LocalRunState): string {
   if (run.status === "stopping") return "Stopping";
+  if (run.plan !== null) return "Waiting for your answer";
   if (run.status === "running") return run.operation === null || run.operation.requirements.length === 0 ? "Planning" : "Working";
   return verdictLabel(run.result?.verdict ?? "failed");
 }
@@ -39,6 +40,10 @@ export function requirementLabel(status: NonNullable<LocalRunState["operation"]>
     case "failed": return "Failed";
     case "blocked": return "Blocked";
   }
+}
+
+export function money(dollars: number): string {
+  return dollars > 0 && dollars < 0.01 ? "less than $0.01" : `$${dollars.toFixed(2)}`;
 }
 
 /** Double quotes work in sh, PowerShell and cmd. Windows paths cannot contain one, and other names get escaped. */

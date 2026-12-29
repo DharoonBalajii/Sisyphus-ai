@@ -47,20 +47,20 @@ function roleWords(role: string): readonly string[] {
     .filter((word) => word.length > 0);
 }
 
-const assuranceWord = /^(?:qa|quality|review(?:s|er|ers|ing)?|test(?:s|er|ers|ing)?|security|audit(?:s|or|ors|ing)?)$/u;
-const advisoryWord = /^(?:architect(?:s|ure)?|product|requirements?|research(?:er|ers)?|design(?:er|ers)?|accessibility|performance|documentation)$/u;
+/** Someone who only judges, whatever else the title says. */
+const judgingWord = /^(?:qa|quality|review(?:s|er|ers|ing)?|testers?|audit(?:s|or|ors|ing)?)$/u;
+/** Someone who makes something, so a "test engineer" writes tests and a "documentation writer" writes documents. */
+const makingWord = /^(?:engineer|developer|programmer|implementer|builder|writer|author|optimi[sz]er)$/u;
+const assuranceWord = /^(?:test(?:s|ing)?|security|design(?:er|ers)?)$/u;
+const advisoryWord = /^(?:architect(?:s|ure)?|product|requirements?|research(?:er|ers)?|accessibility|performance|documentation)$/u;
 
 export function isReviewRole(role: string): boolean {
   const words = roleWords(role);
+  if (words.some((word) => judgingWord.test(word))) return true;
+  if (words.some((word) => makingWord.test(word))) return false;
   if (words.some((word) => assuranceWord.test(word))) return true;
-  if (isDesignAssuranceRole(words)) return true;
   if (implementationDomainOf(role) !== undefined) return false;
   return words.some((word) => advisoryWord.test(word));
-}
-
-function isDesignAssuranceRole(words: readonly string[]): boolean {
-  if (words.some((word) => /^(?:engineer|developer|implementer|builder)$/u.test(word))) return false;
-  return words.some((word) => /^design(?:er|ers)?$/u.test(word));
 }
 
 export function assignmentPhase(role: string): "build" | "review" {
@@ -91,6 +91,11 @@ export function validateWorkforceShape(
     }
     assignedDomains.add(domain);
   }
+}
+
+/** The kind of work a role does, for comparing how well agents do it. */
+export function workKind(role: string): string {
+  return implementationDomainOf(role) ?? "general";
 }
 
 /** Every role resolves to one domain, so a combined title never inherits two conflicting path rules. */

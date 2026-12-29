@@ -333,6 +333,8 @@ select {
 
 .local-run textarea,
 .local-run input[type="number"],
+.local-run input[type="text"],
+.local-run select,
 .local-run__project {
   width: 100%;
   padding: 9px 11px;
@@ -431,6 +433,7 @@ select {
 
 .local-run__start {
   min-height: 40px;
+  padding: 0 18px;
   color: #ffffff;
   background: var(--accent);
   border: 0;
@@ -508,6 +511,28 @@ select {
 .local-run__status--failed {
   color: var(--danger);
   background: var(--danger-soft);
+}
+
+.local-run__plan {
+  display: grid;
+  gap: 20px;
+}
+
+.local-run__plan > li {
+  display: grid;
+  gap: 10px;
+}
+
+.local-run__answers {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+  align-items: center;
+}
+
+.local-run__address {
+  user-select: all;
+  overflow-wrap: anywhere;
 }
 
 .local-run__branch {

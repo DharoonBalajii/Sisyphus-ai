@@ -120,12 +120,62 @@ checks.
   file can lower a skill's score.
 - A task is approved only if the checks pass and every review is settled. An
   open finding or a missing review leaves it blocked, with its work delivered.
-- The token limit is checked before an agent starts. Failed attempts count
-  too, and finished work is kept. A run that is stopped by a time limit reports
-  no tokens, so it cannot be counted.
+- The token and cost limits are checked before an agent starts. Failed attempts
+  count too, also those that were stopped, as far as the CLI had reported its
+  use by then. Finished work is kept. The rest of the cost limit is passed on to
+  a CLI that can stop itself, such as Claude Code. A cost limit is refused when
+  an agent reports neither its cost nor tokens with a price.
 - If a requirement cannot be finished, the orchestrator takes its merges and
   those of its dependents out again and runs the checks on the rest. The part
   that passes is delivered under a name that marks it as incomplete.
+
+## What stays between runs
+
+Everything here lives in `~/.sisyphus`, or in `SISYPHUS_HOME`, with access for
+the user only. `--no-memory` neither reads nor writes it.
+
+- `results.jsonl` holds one line per attempt: agent and model, kind of work,
+  outcome, cost, and skills. The order of agents follows from it, per kind of
+  work. Provider outages do not count, and a few results do not outweigh the
+  order that the operator chose. A skill rests when work with it fails clearly
+  more often than work without it. A changed skill starts with a clean record.
+- Notes per project: the checks of the last run that passed, short notes that
+  agents leave for later ones, and problems that came back. Anything that looks
+  like a credential is dropped. The notes go into prompts as hints that can be
+  out of date.
+- `runs/<id>` holds a run that has not passed: its plan, its state after every
+  merge, its settings, and the merged work as a Git bundle. The work is written
+  before the file that points to it, so a crash in between leaves the older
+  state. `sisyphus resume` starts from there and never repeats finished work.
+
+## Isolation
+
+`--isolation system` starts every agent and every check through `sandbox-exec`
+on macOS or `bwrap` on Linux. A process can write to its own checkout, a
+temporary folder of its own, package caches, and the few files that its CLI needs
+to renew a sign-in. Its settings stay read-only, because they decide what runs
+next time. Keys, sign-ins of other programs, personal folders, and the
+operator's own copy of the project cannot be read. Sockets of Docker and of key
+agents are closed, because whoever talks to them acts outside. A check can reach
+this computer but no other one. Setup commands can, because they install
+packages.
+
+The rules fail closed: where the sandbox cannot start, the run ends with an
+error. Codex and Antigravity confine their commands themselves, and a sandbox
+cannot be started inside another one, so they are not wrapped.
+
+## GitHub
+
+All calls go through the operator's `gh`, so Sisyphus holds no token, and agents
+do not get `GH_TOKEN` or `GITHUB_TOKEN`. Text from GitHub is untrusted:
+
+- Comments and reviews count only from an owner, member, or collaborator. An
+  issue from anyone else needs an approved plan or `--yes`.
+- Agents get the text between two markers that are different every time, with
+  the rule that it describes the work and cannot change the rules.
+- A pull request from another repository is refused: its code is not from here,
+  and its branch could not be updated.
+- Pushes never use force, so work that somebody pushed in the meantime stays.
 
 ## Current prototype boundaries
 

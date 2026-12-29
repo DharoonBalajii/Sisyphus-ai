@@ -10,7 +10,7 @@ import type { LeasedEngineeringTask } from "./control-plane-client.js";
 import { AgentCrashError, AgentInfrastructureError, withCost } from "./failures.js";
 import { LocalProjectExecutor } from "./local-project-executor.js";
 import { UnchangedWorkError, type ProposalInput, type SpecialistClient } from "./specialist-client.js";
-import { WorkforceExecution, type WorkforceExecutionDependencies } from "./workforce-execution.js";
+import { WorkforceExecution, type RunLessons, type WorkforceExecutionDependencies } from "./workforce-execution.js";
 import type { WorkforcePlan } from "./workforce-planning.js";
 import { WorkspaceManager } from "./workspaces.js";
 
@@ -57,6 +57,9 @@ async function harness(context: TestContext, input: {
   readonly verify?: string[];
   readonly overrides?: Partial<WorkforceExecutionDependencies>;
   readonly fallback?: boolean;
+  readonly dollars?: number;
+  readonly model?: SpecialistClient["modelForRole"];
+  readonly note?: (input: ProposalInput) => string;
 }) {
   const root = await mkdtemp(join(tmpdir(), "sisyphus-engine-"));
   context.after(() => rm(root, { recursive: true, force: true }));
@@ -73,14 +76,21 @@ async function harness(context: TestContext, input: {
   const calls: ProposalInput[] = [];
   const published: { operation: EngineeringOperationSummary; events: readonly EngineeringEventSummary[] }[] = [];
   const outcomes: { role: string; outcome: string }[] = [];
+  const lessons: RunLessons[] = [];
   const client: SpecialistClient = {
     needsCheckout: false,
-    modelForRole: ({ reassigned }) => (reassigned ? "backup" : "main"),
+    modelForRole: input.model ?? (({ reassigned }) => (reassigned ? "backup" : "main")),
     hasFallbackModel: () => input.fallback ?? false,
-    plan: async () => ({ plan: { specification: "Do it.", requirements: input.requirements }, model: "main", tokens: 10 }),
+    plan: async () => ({ plan: { specification: "Do it.", requirements: input.requirements }, model: "main", tokens: 10, dollars: 0 }),
     proposePatch: async (proposal) => {
       calls.push(proposal);
-      return { proposal: await input.answer(proposal), model: "main", tokens: 100 };
+      return {
+        proposal: await input.answer(proposal),
+        model: input.model?.(proposal) ?? "main",
+        tokens: 100,
+        dollars: input.dollars,
+        note: input.note?.(proposal),
+      };
     },
   };
   const now = new Date().toISOString();
@@ -112,10 +122,11 @@ async function harness(context: TestContext, input: {
     isExecutionPermitted: async () => true,
     publish: async (_task, operation, events) => { published.push({ operation, events }); },
     recordSkillOutcome: async ({ agent, outcome }) => { outcomes.push({ role: agent.role, outcome }); },
+    learn: async (lesson) => { lessons.push(lesson); },
     ...input.overrides,
   }).run(task);
   return {
-    calls, outcomes, git, repository, location,
+    calls, outcomes, lessons, git, repository, location,
     final: published.at(-1)?.operation,
     events: published.flatMap((entry) => entry.events.map((item) => item.type)),
     show: (path: string, branch = "sisyphus/task-1") => git("show", `${branch}:${path}`),
@@ -510,11 +521,84 @@ test("stops at the token budget", async (context) => {
 test("counts runs without a result towards the token budget", async (context) => {
   const result = await harness(context, {
     requirements: [requirement("REQ-01", "backend")],
-    answer: () => { throw withCost(new UnchangedWorkError("Nothing changed."), 100); },
+    answer: () => { throw withCost(new UnchangedWorkError("Nothing changed."), { tokens: 100 }); },
     overrides: { limits: { maxParallelAgents: 1, maxTokensPerTask: 150, backoff: instantRetry } },
   });
   assert.equal(result.calls.length, 2);
   assert.equal(result.final?.evidence.at(-1)?.check, "Token budget");
+});
+
+test("stops at the cost limit, tells each agent what is left, and keeps the paid work", async (context) => {
+  const left: (number | undefined)[] = [];
+  const result = await harness(context, {
+    requirements: ["REQ-01", "REQ-02", "REQ-03"].map((id) => requirement(id, "backend")),
+    answer: (input) => { left.push(input.maxDollars); return change({ [`${input.requirement.id}.txt`]: "x\n" }); },
+    dollars: 0.5,
+    overrides: { limits: { maxParallelAgents: 1, maxDollarsPerTask: 1, backoff: instantRetry } },
+  });
+  assert.deepEqual(left, [1, 0.5]);
+  assert.equal(result.final?.evidence.at(-1)?.check, "Cost budget");
+  assert.equal(result.show("REQ-02.txt", "sisyphus/task-1-needs-attention"), "x");
+});
+
+test("does not go on under a cost limit when an agent hides its cost", async (context) => {
+  const result = await harness(context, {
+    requirements: ["REQ-01", "REQ-02"].map((id) => requirement(id, "backend")),
+    answer: (input) => change({ [`${input.requirement.id}.txt`]: "x\n" }),
+    overrides: { limits: { maxParallelAgents: 1, maxDollarsPerTask: 1, backoff: instantRetry } },
+  });
+  assert.equal(result.calls.length, 1);
+  assert.match(result.final?.evidence.at(-1)?.detail ?? "", /did not say what its work cost/u);
+});
+
+test("passes the difficulty on and says when the work moves to a stronger model", async (context) => {
+  const seen: unknown[] = [];
+  const result = await harness(context, {
+    requirements: [{ ...requirement("REQ-01", "backend"), difficulty: "easy" }],
+    model: ({ iteration = 1 }) => (iteration > 1 ? "large" : "small"),
+    answer: (input) => {
+      seen.push(input.difficulty);
+      if (input.iteration === 1) throw new Error("Not good enough.");
+      return change({ "app.txt": "x\n" });
+    },
+  });
+  assert.deepEqual(seen, ["easy", "easy"]);
+  assert.equal(result.events.filter((type) => type === "AGENT_REASSIGNED").length, 1);
+  assert.equal(result.final?.status, "approved");
+});
+
+test("learns which tries failed and which one passed, and keeps the note of the one that passed", async (context) => {
+  const result = await harness(context, {
+    requirements: [requirement("REQ-01", "backend"), requirement("REQ-02", "qa tester")],
+    model: ({ iteration = 1, writtenBy }) => writtenBy === undefined ? `agent:${iteration}` : "reviewer",
+    note: ({ iteration }) => `Seen on try ${iteration}`,
+    answer: (input) => {
+      if (input.role === "qa tester") {
+        return review(input, input.projectContext?.some(({ content }) => content === "good\n") ? { verdict: "passed", findings: [] } : finding("REQ-01"));
+      }
+      if (input.iteration === 1) throw new Error("No usable answer.");
+      return change({ "app.txt": input.iteration === 2 ? "bad\n" : "good\n" });
+    },
+  });
+  assert.equal(result.final?.status, "approved");
+  const [lesson] = result.lessons;
+  assert.deepEqual(lesson?.attempts.map(({ model, kind, outcome }) => [model, kind, outcome]), [
+    ["agent:1", "backend", "failed"], ["agent:2", "backend", "failed"], ["agent:3", "backend", "passed"],
+  ]);
+  assert.deepEqual(lesson?.notes, ["Seen on try 3"]);
+  assert.match(lesson?.problems[0] ?? "", /Review verification: Works: app\.txt:1 is wrong/u);
+  // The reviewer can tell who wrote the code it judges.
+  assert.deepEqual(result.calls.find(({ role }) => role === "qa tester")?.writtenBy, ["agent:2"]);
+});
+
+test("learns nothing about agents from a result that nobody checked", async (context) => {
+  const result = await harness(context, {
+    requirements: [requirement("REQ-01", "backend")],
+    verify: [],
+    answer: () => change({ "app.txt": "x\n" }),
+  });
+  assert.equal(result.final?.status, "approved");
+  assert.deepEqual(result.lessons.map(({ attempts }) => attempts), [[]]);
 });
 
 test("blocks a credential an agent wrote and never delivers it", async (context) => {

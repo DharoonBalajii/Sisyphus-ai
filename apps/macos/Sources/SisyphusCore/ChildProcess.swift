@@ -59,6 +59,12 @@ final class ChildProcess: Sendable {
         self.process = process
     }
 
+    func send(_ data: Data) {
+        // Writing to a command that has just ended would otherwise end the app as well.
+        _ = fcntl(input.fileHandleForWriting.fileDescriptor, F_SETNOSIGPIPE, 1)
+        try? input.fileHandleForWriting.write(contentsOf: data)
+    }
+
     func closeInput() {
         try? input.fileHandleForWriting.close()
     }

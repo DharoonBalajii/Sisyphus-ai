@@ -1,0 +1,25 @@
+name: macOS app
+
+on:
+  workflow_dispatch:
+  pull_request:
+    # Slow to start, and expensive in a private copy, so only when the native app or its messages have changed.
+    paths:
+      - .github/workflows/macos-app.yml
+      - apps/macos/**
+      - packages/ui/src/contracts.ts
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  swift:
+    runs-on: macos-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - run: swift test --package-path apps/macos

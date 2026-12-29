@@ -14,6 +14,8 @@ export interface ProcessRequest {
   /** Stops an agent that prints nothing for this long. Zero turns the check off. */
   readonly stallTimeoutMs: number;
   readonly signal?: AbortSignal | undefined;
+  /** Gets what the program had printed when it was stopped before its end. */
+  readonly onStopped?: ((stdout: string) => void) | undefined;
 }
 
 export interface ProcessResult {
@@ -121,6 +123,7 @@ export async function runProcess(request: ProcessRequest): Promise<ProcessResult
       // A CLI can exit while a tool it launched keeps running. Nothing may outlive the attempt.
       killTree(child, "SIGKILL");
       if (failure !== undefined) {
+        request.onStopped?.(stdout.text());
         rejectPromise(failure);
         return;
       }
@@ -192,7 +195,7 @@ class OutputBuffer {
   }
 }
 
-const withheldName = /^(?:SISYPHUS_|SUPABASE_|NEXT_PUBLIC_SUPABASE_|RESEND_|SEND_EMAIL_|AWS_|GIT_)|^(?:DATABASE_URL|PGPASSWORD|CLAUDECODE|ELECTRON_RUN_AS_NODE)$|^CLAUDE_CODE_(?:ENTRYPOINT|SESSION|SSE_PORT)/u;
+const withheldName = /^(?:SISYPHUS_|SUPABASE_|NEXT_PUBLIC_SUPABASE_|RESEND_|SEND_EMAIL_|AWS_|GIT_)|^(?:DATABASE_URL|PGPASSWORD|CLAUDECODE|ELECTRON_RUN_AS_NODE)$|^(?:GH|GITHUB)_(?:ENTERPRISE_)?TOKEN$|^CLAUDE_CODE_(?:ENTRYPOINT|SESSION|SSE_PORT)/u;
 
 /**
  * Agents run model-chosen commands, so the control-plane token, database URL and cloud

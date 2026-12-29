@@ -10,6 +10,8 @@ export interface AgentInvocation {
   readonly directory: string;
   readonly prompt: string;
   readonly model?: string;
+  /** The run should end by itself once it has cost this much, where the CLI can do that. */
+  readonly maxDollars?: number;
 }
 
 /**
@@ -24,13 +26,26 @@ export interface AgentConnection {
   readonly promptVia: "stdin" | "argument";
   /** True when the CLI prints events while it works, so silence means it is stuck. */
   readonly streams: boolean;
+  /** What the CLI says about its cost. A cost limit needs dollars, or tokens and a price. */
+  readonly reports: "dollars" | "tokens" | "nothing";
   arguments(input: AgentInvocation): readonly string[];
   stdin?(prompt: string): string;
   environment?(access: AgentAccess): NodeJS.ProcessEnv;
+  /**
+   * What isolation has to know: "own" when the CLI confines its commands itself, which cannot be
+   * done twice, or the paths in the home folder that it must be able to change. Everything else
+   * there stays read-only, above all settings that decide what the CLI runs next time.
+   */
+  readonly isolation?: "own" | { readonly state: readonly string[]; readonly settings?: readonly string[] };
+  /** Sign-in through one of these variables makes the keychain unnecessary. */
+  readonly signInVariables?: readonly string[];
   /** For a CLI whose flags differ between the versions people have installed. */
   forVersion?(version: string | undefined): AgentConnection;
   read(stdout: string): AgentAnswer;
 }
+
+/** Where macOS keeps sign-ins. A CLI that uses it can ask for those of other programs too. */
+export const keychain = "Library/Keychains";
 
 /*
  * Every connection grants the least access that still lets the agent do its job: edit
@@ -45,6 +60,7 @@ const openCode: AgentConnection = {
   homepage: "https://opencode.ai/docs/cli/",
   promptVia: "stdin",
   streams: true,
+  reports: "dollars",
   // Without a server of its own, version 2 can join a running one that ignores the permissions below.
   arguments: ({ model }) => ["run", "--standalone", "--format", "json", ...option("--model", model)],
   environment: (access) => ({
@@ -60,6 +76,7 @@ const openCode: AgentConnection = {
     }),
   }),
   read: readOpenCodeStream,
+  isolation: { state: [".local/share/opencode", ".local/state/opencode", ".cache/opencode"] },
   forVersion: (version) => /^[01]\./u.test(version ?? "") ? openCodeVersion1 : openCode,
 };
 
@@ -86,7 +103,8 @@ const builtInConnections: readonly AgentConnection[] = [
     homepage: "https://code.claude.com/docs/en/headless",
     promptVia: "stdin",
     streams: true,
-    arguments: ({ access, model }) => [
+    reports: "dollars",
+    arguments: ({ access, model, maxDollars }) => [
       "--print",
       "--output-format", "stream-json",
       "--verbose",
@@ -99,8 +117,11 @@ const builtInConnections: readonly AgentConnection[] = [
         ? ["--permission-mode", "acceptEdits", "--tools", "Read,Glob,Grep,Edit,Write,NotebookEdit,Bash"]
         : ["--permission-mode", "dontAsk", "--tools", "Read,Glob,Grep"]),
       ...option("--model", model),
+      ...option("--max-budget-usd", maxDollars === undefined ? undefined : Math.max(0.01, maxDollars).toFixed(2)),
     ],
     read: readClaudeStream,
+    isolation: { state: [".claude/.oauth_refresh.lock", ".claude/sessions", ".claude/cache", ".local/state/claude", keychain] },
+    signInVariables: ["ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN"],
   },
   {
     id: "codex",
@@ -109,6 +130,7 @@ const builtInConnections: readonly AgentConnection[] = [
     homepage: "https://learn.chatgpt.com/docs/non-interactive-mode",
     promptVia: "stdin",
     streams: true,
+    reports: "tokens",
     arguments: ({ access, model }) => [
       "exec",
       "--json",
@@ -118,6 +140,7 @@ const builtInConnections: readonly AgentConnection[] = [
       "-",
     ],
     read: readCodexStream,
+    isolation: "own",
   },
   openCode,
   {
@@ -127,6 +150,7 @@ const builtInConnections: readonly AgentConnection[] = [
     homepage: "https://antigravity.google/docs/cli/headless/",
     promptVia: "stdin",
     streams: true,
+    reports: "tokens",
     arguments: ({ access, model }) => [
       "--input-format", "stream-json",
       "--output-format", "stream-json",
@@ -136,6 +160,7 @@ const builtInConnections: readonly AgentConnection[] = [
     ],
     stdin: (prompt) => `${JSON.stringify({ event: "user", message: { content: prompt } })}\n`,
     read: readAntigravityStream,
+    isolation: "own",
   },
   {
     id: "gemini",
@@ -144,6 +169,7 @@ const builtInConnections: readonly AgentConnection[] = [
     homepage: "https://geminicli.com/docs/cli/headless/",
     promptVia: "stdin",
     streams: true,
+    reports: "tokens",
     arguments: ({ access, model }) => [
       "--output-format", "stream-json",
       "--approval-mode", access === "edit" ? "auto_edit" : "plan",
@@ -152,6 +178,8 @@ const builtInConnections: readonly AgentConnection[] = [
       ...option("--model", model),
     ],
     read: readGeminiStream,
+    isolation: { state: [".gemini", keychain], settings: [".gemini/settings.json", ".gemini/GEMINI.md", ".gemini/commands", ".gemini/extensions", ".gemini/hooks", ".gemini/policies", ".gemini/skills", ".gemini/trustedFolders.json"] },
+    signInVariables: ["GEMINI_API_KEY", "GOOGLE_API_KEY"],
   },
   {
     id: "copilot",
@@ -160,6 +188,7 @@ const builtInConnections: readonly AgentConnection[] = [
     homepage: "https://docs.github.com/en/copilot/reference/copilot-cli-reference/cli-programmatic-reference",
     promptVia: "stdin",
     streams: false,
+    reports: "nothing",
     arguments: ({ access, model }) => [
       "--silent",
       "--no-ask-user",
@@ -168,6 +197,8 @@ const builtInConnections: readonly AgentConnection[] = [
       ...(model === undefined ? [] : [`--model=${model}`]),
     ],
     read: readPlainText,
+    isolation: { state: [".copilot", keychain], settings: [".copilot/mcp-config.json", ".copilot/agents", ".copilot/hooks", ".copilot/skills", ".copilot/copilot-instructions.md"] },
+    signInVariables: ["COPILOT_GITHUB_TOKEN", "GH_TOKEN", "GITHUB_TOKEN"],
   },
   {
     id: "qwen",
@@ -176,12 +207,14 @@ const builtInConnections: readonly AgentConnection[] = [
     homepage: "https://qwenlm.github.io/qwen-code-docs/en/users/features/headless/",
     promptVia: "stdin",
     streams: true,
+    reports: "tokens",
     arguments: ({ access, model }) => [
       "--output-format", "stream-json",
       "--approval-mode", access === "edit" ? "auto-edit" : "plan",
       ...option("--model", model),
     ],
     read: readClaudeStream,
+    isolation: { state: [".qwen"], settings: [".qwen/settings.json", ".qwen/QWEN.md", ".qwen/agents", ".qwen/commands", ".qwen/extensions", ".qwen/hooks", ".qwen/skills", ".qwen/trustedFolders.json"] },
   },
   {
     // Cursor's CLI became Grok Build. Its installer now sets up this command.
@@ -191,6 +224,7 @@ const builtInConnections: readonly AgentConnection[] = [
     homepage: "https://docs.grok.com/build/cli/headless-scripting",
     promptVia: "stdin",
     streams: false,
+    reports: "nothing",
     arguments: ({ access, model }) => [
       "--no-auto-update",
       "--output-format", "plain",
@@ -203,6 +237,7 @@ const builtInConnections: readonly AgentConnection[] = [
       "-p",
     ],
     read: readPlainText,
+    isolation: { state: [".grok", keychain], settings: [".grok/config.toml", ".grok/agents", ".grok/hooks", ".grok/plugins", ".grok/skills"] },
   },
   {
     id: "aider",
@@ -211,6 +246,7 @@ const builtInConnections: readonly AgentConnection[] = [
     homepage: "https://aider.chat/docs/scripting.html",
     promptVia: "argument",
     streams: false,
+    reports: "nothing",
     arguments: ({ access, prompt, model }) => [
       "--yes-always",
       // Sisyphus records the work itself, and Aider's own files must not end up in it.
@@ -230,6 +266,7 @@ const builtInConnections: readonly AgentConnection[] = [
       "--message", prompt,
     ],
     read: readPlainText,
+    isolation: { state: [".aider"] },
   },
 ];
 
@@ -253,6 +290,8 @@ const CustomConnectionSchema = z
     /** Used for planning and reviewing. Without it the agent gets `arguments` for those too. */
     readOnlyArguments: z.array(z.string().max(2_000)).max(60).optional(),
     output: OutputFormatSchema.default("text"),
+    /** Paths in the home folder that the agent must be able to change when it runs isolated. */
+    state: z.array(z.string().trim().min(1).max(300).refine((path) => !/^[/~]|(?:^|\/)\.\.(?:\/|$)/u.test(path), "Write it relative to the home folder, such as .my-agent.")).max(20).default([]),
   })
   .strict();
 
@@ -264,6 +303,7 @@ function customConnection(input: z.infer<typeof CustomConnectionSchema>): AgentC
     command: input.command,
     promptVia: viaArgument ? "argument" : "stdin",
     streams: input.output !== "text",
+    reports: input.output === "text" ? "nothing" : input.output === "claude" || input.output === "opencode" ? "dollars" : "tokens",
     arguments: ({ access, directory, prompt, model }) => {
       const template = access === "read-only" ? input.readOnlyArguments ?? input.arguments : input.arguments;
       return template
@@ -273,6 +313,7 @@ function customConnection(input: z.infer<typeof CustomConnectionSchema>): AgentC
           name === "prompt" ? prompt : name === "directory" ? directory : model ?? ""));
     },
     read: readers[input.output],
+    isolation: { state: input.state },
   };
 }
 

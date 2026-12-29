@@ -1,23 +1,26 @@
 import type { AgentPatchProposal } from "@sisyphus/domain";
 import { AgentReviewVerificationSchema } from "@sisyphus/domain";
 import { z } from "zod";
-import { AgentCrashError, AgentInfrastructureError, costOf, withCost } from "../failures.js";
+import { addSpend, AgentCrashError, AgentInfrastructureError, costOf, withCost, type Spend } from "../failures.js";
+import type { Command, SystemIsolation } from "../isolation.js";
+import { modelOnLadder } from "../model-ladder.js";
 import { reviewReportPath } from "../openrouter.js";
 import { compactSkills } from "../skill-context.js";
 import {
   UnchangedWorkError,
+  type Difficulty,
   type PlanInput,
   type PlanResult,
   type ProposalInput,
   type ProposalResult,
   type SpecialistClient,
 } from "../specialist-client.js";
-import { isReviewRole, ownershipGuidance } from "../workforce-policy.js";
+import { isReviewRole, ownershipGuidance, workKind } from "../workforce-policy.js";
 import { parseJsonDocument, parseWorkforcePlan, planningInstructions } from "../workforce-planning.js";
 import type { AgentCheckout, CollectedChange } from "../workspaces.js";
-import type { AgentAnswer, AgentConnection } from "./definitions.js";
+import { keychain, type AgentAnswer, type AgentConnection } from "./definitions.js";
 import { readVersion } from "./detection.js";
-import { agentEnvironment, findExecutable, runProcess } from "./process-runner.js";
+import { agentEnvironment, findExecutable, runProcess, type ProcessResult } from "./process-runner.js";
 
 /** How long an overloaded CLI goes last, and how long one that is missing or signed out is left alone. */
 const overloadedPauseMs = 60_000;
@@ -32,7 +35,10 @@ export interface CliAgentOptions {
   /** In order of preference. The next one takes over when an agent is stuck or a CLI is unavailable. */
   readonly connections: readonly AgentConnection[];
   readonly roleConnections: Readonly<Record<string, string>>;
-  readonly models: Readonly<Record<string, string>>;
+  /** Models per connection, from the cheapest to the strongest. */
+  readonly models: Readonly<Record<string, readonly string[]>>;
+  /** Dollars per million tokens, by connection or `connection:model`, for a CLI that does not report its cost. */
+  readonly prices?: Readonly<Record<string, number>>;
   /** Added to the end of a connection's own arguments, for example to allow a test command. */
   readonly extraArguments: Readonly<Record<string, readonly string[]>>;
   readonly maxAgents: number;
@@ -40,7 +46,42 @@ export interface CliAgentOptions {
   readonly stallTimeoutMs: number;
   readonly environment: NodeJS.ProcessEnv;
   readonly environmentPassthrough: readonly string[];
+  /** Orders agents by how well they did a kind of work before. Without it the given order counts. */
+  readonly order?: (<Agent extends { readonly model: string }>(agents: readonly Agent[], kind: string) => readonly Agent[]) | undefined;
+  /** What earlier runs learned about the project, for the planner and the builders. */
+  readonly guidance?: (() => string | undefined) | undefined;
+  /** Keeps every agent inside its checkout. Without it an agent has the rights of the operator. */
+  readonly isolation?: SystemIsolation | undefined;
+  /** Folders that an isolated agent must not read, such as the operator's own copy of the project. */
+  readonly closed?: readonly string[] | undefined;
   readonly collect: (checkout: AgentCheckout) => Promise<CollectedChange>;
+}
+
+/** Decides which model does the work. */
+interface Work {
+  readonly role: string;
+  readonly difficulty?: Difficulty | undefined;
+  readonly iteration?: number | undefined;
+  readonly reassigned?: boolean;
+  readonly writtenBy?: readonly string[];
+}
+
+interface Answered {
+  readonly answer: AgentAnswer;
+  readonly connection: AgentConnection;
+  readonly label: string;
+  readonly spend: Spend;
+}
+
+/** The agents that cannot say what they cost, so a cost limit could not be kept with them. */
+export function connectionsWithoutCost(
+  options: Pick<CliAgentOptions, "connections" | "models" | "prices">,
+): readonly AgentConnection[] {
+  return options.connections.filter((connection) => {
+    if (connection.reports !== "tokens") return connection.reports === "nothing";
+    const names = options.models[connection.id]?.map((model) => `${connection.id}:${model}`) ?? [connection.id];
+    return names.some((name) => (options.prices?.[name] ?? options.prices?.[connection.id]) === undefined);
+  });
 }
 
 export class CliAgentClient implements SpecialistClient {
@@ -56,35 +97,41 @@ export class CliAgentClient implements SpecialistClient {
   }
 
   public modelForRole(input: Parameters<SpecialistClient["modelForRole"]>[0]): string {
-    return this.#label(this.#candidates(input.role, input.reassigned === true)[0] ?? this.#first());
+    return this.#label(this.#candidates(input)[0] ?? this.#first(), input);
   }
 
   public hasFallbackModel(input: Parameters<SpecialistClient["hasFallbackModel"]>[0]): boolean {
-    return this.#candidates(input.role, false).length > 1;
+    return this.#candidates({ role: input.role }).length > 1;
   }
 
   public async plan(input: PlanInput): Promise<PlanResult> {
     const instructions = planningInstructions(input, this.options.maxAgents);
     let feedback = "";
     let failure: unknown;
-    let tokens = 0;
+    let spend: Spend = {};
     for (let attempt = 1; attempt <= 3; attempt += 1) {
-      const { answer, connection } = await this.#ask({
-        role: "planner",
-        reassigned: attempt === 3,
+      const { answer, label, spend: spent } = await this.#ask({
+        // Everything after it follows the plan, so the strongest model makes it.
+        work: { role: "planner", difficulty: "hard", reassigned: attempt === 3 },
+        maxDollars: input.maxDollars === undefined ? undefined : input.maxDollars - (spend.dollars ?? 0),
         access: "read-only",
         checkout: requireCheckout(input.checkout),
-        prompt: `${instructions}${feedback}\n\nThe project is in the current directory. Read it if that helps, but do not change anything.\n\nRequest:\n${input.request}`,
+        prompt: [
+          `${instructions}${feedback}`,
+          "The project is in the current directory. Read it if that helps, but do not change anything.",
+          ...this.#guidance(),
+          `Request:\n${input.request}`,
+        ].join("\n\n"),
         signal: input.signal,
-      });
-      tokens += answer.tokens ?? 0;
+      }).catch((error: unknown) => { throw withCost(error, spend); });
+      spend = addSpend(spend, spent);
       try {
         const plan = parseWorkforcePlan({
           content: parseJsonDocument(answer.text),
           maxAgents: this.options.maxAgents,
           project: input.project,
         });
-        return { plan, model: this.#label(connection), tokens };
+        return { plan, model: label, tokens: spend.tokens, dollars: spend.dollars };
       } catch (error: unknown) {
         failure = error;
         const reason = error instanceof Error ? error.message.slice(0, 500) : "The plan was not valid.";
@@ -92,35 +139,34 @@ export class CliAgentClient implements SpecialistClient {
       }
     }
     const detail = failure instanceof Error ? failure.message.slice(0, 300) : "invalid planner output";
-    throw withCost(new Error(`The Sisyphus planner exhausted three attempts: ${detail}`), tokens);
+    throw withCost(new Error(`The Sisyphus planner exhausted three attempts: ${detail}`), spend);
   }
 
   public async proposePatch(input: ProposalInput): Promise<ProposalResult> {
     const review = isReviewRole(input.role);
     const checkout = requireCheckout(input.checkout);
-    const { answer, connection } = await this.#ask({
-      role: input.role,
-      reassigned: input.reassigned === true,
+    const answered = await this.#ask({
+      work: input,
       access: review ? "read-only" : "edit",
       checkout,
-      prompt: review ? reviewPrompt(input) : buildPrompt(input),
+      prompt: review ? reviewPrompt(input) : buildPrompt(input, this.#guidance()),
+      maxDollars: input.maxDollars,
       signal: input.signal,
     });
     try {
-      return await this.#result(input, checkout, answer, connection);
+      return await this.#result(input, checkout, answered);
     } catch (error: unknown) {
-      throw withCost(error, answer.tokens);
+      throw withCost(error, answered.spend);
     }
   }
 
   async #result(
     input: ProposalInput,
     checkout: AgentCheckout,
-    answer: AgentAnswer,
-    connection: AgentConnection,
+    { answer, connection, label, spend }: Answered,
   ): Promise<ProposalResult> {
-    const model = this.#label(connection);
-    if (isReviewRole(input.role)) return { proposal: reviewProposal(input, answer), model, tokens: answer.tokens };
+    const cost = { model: label, tokens: spend.tokens, dollars: spend.dollars };
+    if (isReviewRole(input.role)) return { proposal: reviewProposal(input, answer), ...cost };
 
     const change = await this.options.collect(checkout);
     const count = change.changedPaths.length + change.deletedPaths.length;
@@ -135,33 +181,39 @@ export class CliAgentClient implements SpecialistClient {
         files: [...change.files],
         ...(change.deletedPaths.length === 0 ? {} : { deletedPaths: [...change.deletedPaths] }),
       },
-      model,
-      tokens: answer.tokens,
+      ...cost,
       change,
+      note: noteForLater(answer.text),
     };
+  }
+
+  #guidance(): readonly string[] {
+    const guidance = this.options.guidance?.();
+    return guidance === undefined ? [] : [guidance];
   }
 
   /** Tries each suitable CLI in turn when one is missing or signed out. */
   async #ask(input: {
-    readonly role: string;
-    readonly reassigned: boolean;
+    readonly work: Work;
     readonly access: "edit" | "read-only";
     readonly checkout: AgentCheckout;
     readonly prompt: string;
+    readonly maxDollars: number | undefined;
     readonly signal: AbortSignal | undefined;
-  }): Promise<{ answer: AgentAnswer; connection: AgentConnection }> {
+  }): Promise<Answered> {
     let failure: AgentInfrastructureError | undefined;
-    for (const connection of this.#candidates(input.role, input.reassigned)) {
+    for (const connection of this.#candidates(input.work)) {
+      const label = this.#label(connection, input.work);
       try {
         const answer = await this.#run(connection, input);
         this.#troubled.delete(connection.id);
-        return { answer, connection };
+        return { answer, connection, label, spend: this.#spendOf(connection, label, answer) };
       } catch (error: unknown) {
         if (!(error instanceof AgentInfrastructureError)) throw error;
         this.#troubled.set(connection.id, { error, until: Date.now() + (error.retryable ? overloadedPauseMs : unusablePauseMs) });
         if (error.retryable) {
           // Another CLI can start at once, but from a clean copy: this one may have left half-finished edits.
-          const another = this.#candidates(input.role, input.reassigned).some((candidate) => this.#troubleOf(candidate) === undefined);
+          const another = this.#candidates(input.work).some((candidate) => this.#troubleOf(candidate) === undefined);
           throw another
             ? withCost(new AgentInfrastructureError({ reason: error.reason, message: error.message, retryAfterMs: 0 }), costOf(error))
             : error;
@@ -177,7 +229,14 @@ export class CliAgentClient implements SpecialistClient {
 
   async #run(
     configured: AgentConnection,
-    input: { readonly access: "edit" | "read-only"; readonly checkout: AgentCheckout; readonly prompt: string; readonly signal: AbortSignal | undefined },
+    input: {
+      readonly work: Work;
+      readonly access: "edit" | "read-only";
+      readonly checkout: AgentCheckout;
+      readonly prompt: string;
+      readonly maxDollars: number | undefined;
+      readonly signal: AbortSignal | undefined;
+    },
   ): Promise<AgentAnswer> {
     const executable = await findExecutable(configured.command, this.#environment);
     if (executable === undefined) {
@@ -187,8 +246,10 @@ export class CliAgentClient implements SpecialistClient {
       });
     }
     const connection = configured.forVersion?.(await this.#versionOf(configured, executable)) ?? configured;
-    const model = this.options.models[connection.id];
-    const result = await runProcess({
+    const model = this.#modelOf(connection, input.work);
+    const label = this.#label(connection, input.work);
+    let printed = "";
+    const command: Command = {
       executable,
       arguments: [
         ...connection.arguments({
@@ -196,21 +257,62 @@ export class CliAgentClient implements SpecialistClient {
           directory: input.checkout.directory,
           prompt: input.prompt,
           ...(model === undefined ? {} : { model }),
+          ...(input.maxDollars === undefined ? {} : { maxDollars: input.maxDollars }),
         }),
         ...(this.options.extraArguments[connection.id] ?? []),
       ],
+      environment: {
+        ...this.#environment,
+        // A variable that is kept from agents in general can be how this one signs in.
+        ...Object.fromEntries((connection.signInVariables ?? []).flatMap((name) => {
+          const value = this.options.environment[name];
+          return value === undefined ? [] : [[name, value]];
+        })),
+        ...connection.environment?.(input.access),
+      },
+    };
+    const start = (inside: Command): Promise<ProcessResult> => runProcess({
+      ...inside,
       cwd: input.checkout.directory,
-      environment: { ...this.#environment, ...connection.environment?.(input.access) },
       stdin: connection.promptVia === "stdin" ? connection.stdin?.(input.prompt) ?? input.prompt : undefined,
       timeoutMs: this.options.timeoutMs,
       stallTimeoutMs: connection.streams ? this.options.stallTimeoutMs : 0,
       signal: input.signal,
+      onStopped: (stdout) => { printed = stdout; },
+    });
+    const result = await this.#confined(connection, input.checkout, command, start).catch((error: unknown) => {
+      // The part of the work before the stop was not free either.
+      throw withCost(error, this.#spendOf(connection, label, connection.read(printed)));
     });
     const answer = connection.read(result.stdout);
     if (result.exitCode === 0 && answer.failure === undefined) return answer;
     const reported = (answer.quotesAgent === true ? undefined : answer.failure) ?? lastLines(result.stderr);
     const shown = reported ?? answer.failure ?? lastLines(result.stdout);
-    throw withCost(processFailure(connection, { reported, shown }, result.exitCode), answer.tokens);
+    throw withCost(processFailure(connection, { reported, shown }, result.exitCode), this.#spendOf(connection, label, answer));
+  }
+
+  async #confined(
+    connection: AgentConnection,
+    checkout: AgentCheckout,
+    command: Command,
+    start: (command: Command) => Promise<ProcessResult>,
+  ): Promise<ProcessResult> {
+    const needs = connection.isolation ?? { state: [] };
+    if (this.options.isolation === undefined || needs === "own") return start(command);
+    const signedIn = connection.signInVariables?.some((name) => (command.environment[name] ?? "") !== "") === true;
+    return this.options.isolation.confine(command, {
+      directory: checkout.directory,
+      network: true,
+      state: signedIn ? needs.state.filter((path) => path !== keychain) : needs.state,
+      settings: needs.settings ?? [],
+      closed: this.options.closed ?? [],
+    }, start);
+  }
+
+  #spendOf(connection: AgentConnection, label: string, answer: AgentAnswer): Spend {
+    const price = this.options.prices?.[label] ?? this.options.prices?.[connection.id];
+    const estimate = price === undefined || answer.tokens === undefined ? undefined : (answer.tokens / 1_000_000) * price;
+    return { tokens: answer.tokens, dollars: answer.dollars ?? estimate };
   }
 
   #troubleOf(connection: AgentConnection): AgentInfrastructureError | undefined {
@@ -218,19 +320,31 @@ export class CliAgentClient implements SpecialistClient {
     return trouble === undefined || trouble.until <= Date.now() ? undefined : trouble.error;
   }
 
-  #candidates(role: string, reassigned: boolean): readonly AgentConnection[] {
+  #candidates(work: Work): readonly AgentConnection[] {
     const usable = this.options.connections.filter((connection) => this.#troubleOf(connection)?.retryable !== false);
-    const normalizedRole = role.trim().toLowerCase();
+    const normalizedRole = work.role.trim().toLowerCase();
     const assigned = this.options.roleConnections[normalizedRole] ??
       Object.entries(this.options.roleConnections).find(([name]) => normalizedRole.split(/[^a-z0-9]+/u).includes(name))?.[1];
     const preferred = usable.find((connection) => connection.id === assigned);
-    // With two or more CLIs, the reviewer is not the agent that wrote the code.
     const ordered = preferred === undefined
-      ? isReviewRole(role) && usable.length > 1 ? [...usable.slice(1), ...usable.slice(0, 1)] : usable
+      ? isReviewRole(work.role) ? this.#reviewers(usable, work) : this.#builders(usable, work)
       : [preferred, ...usable.filter((connection) => connection !== preferred)];
-    const rotated = reassigned && ordered.length > 1 ? [...ordered.slice(1), ...ordered.slice(0, 1)] : ordered;
+    const rotated = work.reassigned === true && ordered.length > 1 ? [...ordered.slice(1), ...ordered.slice(0, 1)] : ordered;
     const isOverloaded = (connection: AgentConnection): boolean => this.#troubleOf(connection) !== undefined;
     return [...rotated.filter((connection) => !isOverloaded(connection)), ...rotated.filter(isOverloaded)];
+  }
+
+  /** With two or more CLIs, the reviewer is not the agent that wrote the code. */
+  #reviewers(usable: readonly AgentConnection[], work: Work): readonly AgentConnection[] {
+    if (work.writtenBy === undefined) return [...usable.slice(1), ...usable.slice(0, 1)];
+    const written = (connection: AgentConnection): number =>
+      work.writtenBy?.filter((model) => model.split(":")[0] === connection.id).length ?? 0;
+    return usable.toSorted((left, right) => written(left) - written(right));
+  }
+
+  #builders(usable: readonly AgentConnection[], work: Work): readonly AgentConnection[] {
+    const agents = usable.map((connection) => ({ connection, model: this.#label(connection, { ...work, iteration: 1 }) }));
+    return (this.options.order?.(agents, workKind(work.role)) ?? agents).map(({ connection }) => connection);
   }
 
   #versionOf(connection: AgentConnection, executable: string): Promise<string | undefined> {
@@ -243,8 +357,12 @@ export class CliAgentClient implements SpecialistClient {
     return this.options.connections[0]!;
   }
 
-  #label(connection: AgentConnection): string {
-    const model = this.options.models[connection.id];
+  #modelOf(connection: AgentConnection, work: Omit<Work, "role">): string | undefined {
+    return modelOnLadder(this.options.models[connection.id] ?? [], work);
+  }
+
+  #label(connection: AgentConnection, work: Omit<Work, "role">): string {
+    const model = this.#modelOf(connection, work);
     return (model === undefined ? connection.id : `${connection.id}:${model}`).slice(0, 200);
   }
 }
@@ -254,12 +372,18 @@ function requireCheckout(checkout: AgentCheckout | undefined): AgentCheckout {
   return checkout;
 }
 
-function buildPrompt(input: ProposalInput): string {
+/** One line that an agent marked as useful for whoever works on this project next. */
+function noteForLater(text: string): string | undefined {
+  return /^[\s>*_-]*note for later[*_]*\s*:[*_]*\s*(\S.*)$/imu.exec(text)?.[1]?.trim();
+}
+
+function buildPrompt(input: ProposalInput, guidance: readonly string[]): string {
   return [
     `You are the ${input.role} specialist on a team of coding agents. The project is in the current directory, which is your own private copy.`,
     `Complete exactly one work package, ${input.requirement.id}: ${input.requirement.title}`,
     `Acceptance criteria:\n${bullets(input.requirement.acceptanceCriteria)}`,
-    `It is part of this larger request, which other specialists are also working on:\n${input.request}`,
+    `It is part of this request, and other specialists may be working on the rest of it:\n${input.request}`,
+    "The title and the criteria are a summary that somebody else wrote. Where the request is more exact, or says something else, the request counts. Use its names, fields, formats, limits and texts exactly as they are written there.",
     ...(input.feedback === undefined
       ? []
       : [`Your previous attempt was not accepted. Fix this first:\n${input.feedback.slice(0, 6_000)}`]),
@@ -273,7 +397,11 @@ function buildPrompt(input: ProposalInput): string {
       "- Do not commit, push, create branches or add credentials. Sisyphus records and merges your work.",
       "- Do not claim that something works unless you checked it.",
       "Finish with one or two sentences on what you changed.",
+      ...(input.project === "existing"
+        ? ["If you found out something that is not written down in the project and will save the next developer time, such as how to run one test, add a last line that starts with \"Note for later:\". Most work needs no such line."]
+        : []),
     ].join("\n"),
+    ...guidance,
     ...skillSection(input),
   ].join("\n\n");
 }

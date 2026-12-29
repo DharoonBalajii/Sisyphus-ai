@@ -18,10 +18,13 @@ import {
   type SelectedEngineeringSkill,
 } from "./control-plane-client.js";
 import type { ProjectExecutor } from "./execution.js";
+import type { SystemIsolation } from "./isolation.js";
 import { LocalProjectExecutor } from "./local-project-executor.js";
 import { LocalStaticExecutor } from "./local-static-executor.js";
 import { OpenRouterClient } from "./openrouter.js";
 import type { SpecialistClient } from "./specialist-client.js";
+import { ProjectMemory } from "./memory/project-memory.js";
+import { ResultLog } from "./memory/result-log.js";
 import { WorkforceExecution } from "./workforce-execution.js";
 import { WorkspaceManager } from "./workspaces.js";
 
@@ -32,8 +35,11 @@ export class EngineeringOrchestrator {
   readonly #openRouter: OpenRouterClient | undefined;
   readonly #sandbox: CodeBuildSandbox | undefined;
   readonly #localExecutor: ProjectExecutor;
+  /** What earlier tasks showed about the connected agents and the target project. */
+  readonly #results: ResultLog | undefined;
+  #memory: ProjectMemory | undefined;
 
-  public constructor(private readonly configuration: OrchestratorConfiguration) {
+  public constructor(private readonly configuration: OrchestratorConfiguration, isolation?: SystemIsolation) {
     this.#controlPlane = new ControlPlaneClient(
       configuration.apiUrl,
       configuration.orchestratorToken,
@@ -43,12 +49,18 @@ export class EngineeringOrchestrator {
       configuration.workspaceRoot,
       configuration.executionArchiveRoot,
     );
+    const results = configuration.agents === undefined ? undefined : new ResultLog(configuration.stateFolder);
+    this.#results = results;
     this.#agents =
       configuration.agents === undefined
         ? undefined
         : new CliAgentClient({
             ...configuration.agents,
             maxAgents: configuration.maxAgents,
+            order: (candidates, kind) => results?.order(candidates, kind) ?? candidates,
+            guidance: () => this.#memory?.guidance(),
+            isolation,
+            closed: configuration.project === undefined ? [] : [configuration.project.repository],
             collect: (checkout) => this.#workspaces.collectAgentCheckout(checkout),
           });
     this.#openRouter =
@@ -65,7 +77,7 @@ export class EngineeringOrchestrator {
         : new CodeBuildSandbox(configuration.codebuild);
     this.#localExecutor = configuration.project === undefined
       ? new LocalStaticExecutor()
-      : new LocalProjectExecutor(configuration.project);
+      : new LocalProjectExecutor({ ...configuration.project, isolation });
   }
 
   public async runOnce(signal?: AbortSignal): Promise<boolean> {
@@ -96,6 +108,10 @@ export class EngineeringOrchestrator {
       );
       return;
     }
+    const project = this.configuration.project;
+    if (this.#agents !== undefined && project !== undefined) {
+      this.#memory ??= await ProjectMemory.open(this.configuration.stateFolder, project.repository).catch(() => undefined);
+    }
     await new WorkforceExecution({
       controlPlane: this.#controlPlane,
       workspaces: this.#workspaces,
@@ -105,11 +121,16 @@ export class EngineeringOrchestrator {
       limits: {
         maxParallelAgents: this.configuration.maxParallelAgents,
         maxTokensPerTask: this.configuration.maxTokensPerTask,
+        maxDollarsPerTask: this.configuration.maxDollarsPerTask,
       },
       signal,
       isExecutionPermitted: () => this.#isExecutionPermitted(task),
       publish: async (nextTask, operation, events) => this.#publish(nextTask, operation, events),
       recordSkillOutcome: async (input) => this.#recordSkillOutcome(input),
+      learn: async ({ attempts, notes, problems }) => {
+        await this.#results?.add({ attempts });
+        if (executor.backend === "local-project") await this.#memory?.learn({ notes, problems });
+      },
     }).run(task);
   }
 

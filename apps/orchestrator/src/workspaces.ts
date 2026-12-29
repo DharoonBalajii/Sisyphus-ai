@@ -342,9 +342,35 @@ export class WorkspaceManager {
     return { workspace, commitId: await gitOutput(workspace, ["rev-parse", "HEAD"]) };
   }
 
-  /** Puts the integration folder back to a known commit after a merge that did not work out. */
-  public async resetIntegration(task: TaskWorkspace, commitId: string): Promise<void> {
-    await prepareIntegration(task.repository, join(task.root, "integration"), commitId);
+  /** Puts the integration folder at a known commit, for example after a merge that did not work out. */
+  public async resetIntegration(
+    task: TaskWorkspace,
+    commitId: string,
+  ): Promise<{ readonly workspace: string; readonly commitId: string }> {
+    const workspace = join(task.root, "integration");
+    await prepareIntegration(task.repository, workspace, commitId);
+    return { workspace, commitId };
+  }
+
+  /** Writes the merged work into one small file, which needs the base commit to be read again. */
+  public async exportWork(input: {
+    readonly task: TaskWorkspace;
+    readonly commitId: string;
+    readonly assignmentIds: readonly string[];
+    readonly file: string;
+  }): Promise<void> {
+    const { repository, baseCommit } = input.task;
+    await runGit(repository, ["update-ref", mergedReference, input.commitId]);
+    // Each agent's own branch is needed to take that agent's work out again later.
+    const branches = (await gitOutput(repository, [
+      "for-each-ref", "--format=%(refname)", `--merged=${input.commitId}`,
+      ...input.assignmentIds.map((id) => `refs/heads/task/${safeSegment(id, "assignment ID")}/`),
+    ])).split("\n").filter((reference) => input.assignmentIds.length > 0 && reference !== "");
+    await runGit(repository, ["bundle", "create", "--quiet", input.file, `^${baseCommit}`, mergedReference, ...branches]);
+  }
+
+  public async importWork(task: TaskWorkspace, file: string): Promise<void> {
+    await runGit(task.repository, ["fetch", "--quiet", "--no-tags", file, "refs/heads/task/*:refs/heads/task/*", `${mergedReference}:${mergedReference}`]);
   }
 
   public async changedSinceBase(task: TaskWorkspace, commitId: string): Promise<readonly string[]> {
@@ -471,6 +497,8 @@ export class WorkspaceManager {
     return files;
   }
 }
+
+const mergedReference = "refs/heads/merged";
 
 async function cloneSource(input: {
   readonly root: string;

@@ -18,6 +18,15 @@ test("classifies advisory roles as review work without demoting database archite
   assert.equal(assignmentPhase("authentication engineer"), "build");
 });
 
+test("whoever writes tests, documents or faster code may change files, and whoever judges may not", () => {
+  for (const role of ["test engineer", "documentation writer", "performance engineer", "security engineer", "technical writer"]) {
+    assert.equal(assignmentPhase(role), "build", role);
+  }
+  for (const role of ["qa tester", "qa engineer", "test engineer reviewer", "security reviewer", "security", "code quality engineer"]) {
+    assert.equal(assignmentPhase(role), "review", role);
+  }
+});
+
 test("allows a concurrent specialist workforce with distinct implementation domains", () => {
   assert.doesNotThrow(() =>
     validateWorkforceShape([
