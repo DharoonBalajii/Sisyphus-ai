@@ -1,0 +1,1095 @@
+[
+  {
+    "date": "2026-12-29",
+    "with": "Sisyphus",
+    "agent": "claude-code",
+    "model": "haiku",
+    "isolation": "system",
+    "results": [
+      {
+        "id": "fix-date-range",
+        "round": 1,
+        "kind": "bug",
+        "passed": true,
+        "claimed": true,
+        "seconds": 27,
+        "tokens": 119645,
+        "dollars": 0.0063,
+        "agents": [
+          "software engineer (claude-code:haiku)"
+        ]
+      },
+      {
+        "id": "fix-date-range",
+        "round": 2,
+        "kind": "bug",
+        "passed": true,
+        "claimed": true,
+        "seconds": 28,
+        "tokens": 129256,
+        "dollars": 0.007,
+        "agents": [
+          "software engineer (claude-code:haiku)"
+        ]
+      },
+      {
+        "id": "fix-date-range",
+        "round": 3,
+        "kind": "bug",
+        "passed": true,
+        "claimed": true,
+        "seconds": 28,
+        "tokens": 125523,
+        "dollars": 0.0069,
+        "agents": [
+          "software engineer (claude-code:haiku)"
+        ]
+      },
+      {
+        "id": "parse-csv",
+        "round": 1,
+        "kind": "feature",
+        "passed": true,
+        "claimed": true,
+        "seconds": 45,
+        "tokens": 178602,
+        "dollars": 0.0098,
+        "agents": [
+          "javascript engineer (claude-code:haiku)"
+        ]
+      },
+      {
+        "id": "parse-csv",
+        "round": 2,
+        "kind": "feature",
+        "passed": true,
+        "claimed": true,
+        "seconds": 35,
+        "tokens": 131625,
+        "dollars": 0.0084,
+        "agents": [
+          "javascript engineer (claude-code:haiku)"
+        ]
+      },
+      {
+        "id": "parse-csv",
+        "round": 3,
+        "kind": "feature",
+        "passed": true,
+        "claimed": true,
+        "seconds": 58,
+        "tokens": 207661,
+        "dollars": 0.0116,
+        "agents": [
+          "software engineer (claude-code:haiku)"
+        ]
+      },
+      {
+        "id": "cache-with-expiry",
+        "round": 1,
+        "kind": "feature",
+        "passed": true,
+        "claimed": true,
+        "seconds": 54,
+        "tokens": 187561,
+        "dollars": 0.0122,
+        "agents": [
+          "backend engineer (claude-code:haiku)"
+        ]
+      },
+      {
+        "id": "cache-with-expiry",
+        "round": 2,
+        "kind": "feature",
+        "passed": true,
+        "claimed": true,
+        "seconds": 59,
+        "tokens": 201629,
+        "dollars": 0.013,
+        "agents": [
+          "backend engineer (claude-code:haiku)"
+        ]
+      },
+      {
+        "id": "cache-with-expiry",
+        "round": 3,
+        "kind": "feature",
+        "passed": true,
+        "claimed": true,
+        "seconds": 52,
+        "tokens": 152070,
+        "dollars": 0.0108,
+        "agents": [
+          "test engineer (claude-code:haiku)"
+        ]
+      },
+      {
+        "id": "rename-everywhere",
+        "round": 1,
+        "kind": "refactoring",
+        "passed": true,
+        "claimed": true,
+        "seconds": 33,
+        "tokens": 197629,
+        "dollars": 0.0091,
+        "agents": [
+          "engineer (claude-code:haiku)"
+        ]
+      },
+      {
+        "id": "rename-everywhere",
+        "round": 2,
+        "kind": "refactoring",
+        "passed": true,
+        "claimed": true,
+        "seconds": 33,
+        "tokens": 167253,
+        "dollars": 0.0091,
+        "agents": [
+          "software engineer (claude-code:haiku)"
+        ]
+      },
+      {
+        "id": "rename-everywhere",
+        "round": 3,
+        "kind": "refactoring",
+        "passed": true,
+        "claimed": true,
+        "seconds": 41,
+        "tokens": 180604,
+        "dollars": 0.0091,
+        "agents": [
+          "software engineer (claude-code:haiku)"
+        ]
+      },
+      {
+        "id": "command-options",
+        "round": 1,
+        "kind": "feature",
+        "passed": true,
+        "claimed": true,
+        "seconds": 55,
+        "tokens": 190946,
+        "dollars": 0.0119,
+        "agents": [
+          "backend engineer (claude-code:haiku)"
+        ]
+      },
+      {
+        "id": "command-options",
+        "round": 2,
+        "kind": "feature",
+        "passed": true,
+        "claimed": true,
+        "seconds": 59,
+        "tokens": 276535,
+        "dollars": 0.0141,
+        "agents": [
+          "backend engineer (claude-code:haiku)"
+        ]
+      },
+      {
+        "id": "command-options",
+        "round": 3,
+        "kind": "feature",
+        "passed": true,
+        "claimed": true,
+        "seconds": 72,
+        "tokens": 210399,
+        "dollars": 0.0143,
+        "agents": [
+          "backend developer (claude-code:haiku)"
+        ]
+      },
+      {
+        "id": "api-pages",
+        "round": 1,
+        "kind": "backend",
+        "passed": true,
+        "claimed": true,
+        "seconds": 52,
+        "tokens": 197520,
+        "dollars": 0.0117,
+        "agents": [
+          "backend engineer (claude-code:haiku)"
+        ]
+      },
+      {
+        "id": "api-pages",
+        "round": 2,
+        "kind": "backend",
+        "passed": true,
+        "claimed": true,
+        "seconds": 51,
+        "tokens": 158963,
+        "dollars": 0.0106,
+        "agents": [
+          "backend engineer (claude-code:haiku)"
+        ]
+      },
+      {
+        "id": "api-pages",
+        "round": 3,
+        "kind": "backend",
+        "passed": true,
+        "claimed": true,
+        "seconds": 52,
+        "tokens": 161030,
+        "dollars": 0.0108,
+        "agents": [
+          "backend engineer (claude-code:haiku)"
+        ]
+      },
+      {
+        "id": "limited-queue",
+        "round": 1,
+        "kind": "bug",
+        "passed": true,
+        "claimed": true,
+        "seconds": 38,
+        "tokens": 172924,
+        "dollars": 0.0095,
+        "agents": [
+          "backend engineer (claude-code:haiku)"
+        ]
+      },
+      {
+        "id": "limited-queue",
+        "round": 2,
+        "kind": "bug",
+        "passed": true,
+        "claimed": true,
+        "seconds": 38,
+        "tokens": 165935,
+        "dollars": 0.01,
+        "agents": [
+          "software engineer (claude-code:haiku)"
+        ]
+      },
+      {
+        "id": "limited-queue",
+        "round": 3,
+        "kind": "bug",
+        "passed": true,
+        "claimed": true,
+        "seconds": 45,
+        "tokens": 145284,
+        "dollars": 0.0097,
+        "agents": [
+          "backend engineer (claude-code:haiku)"
+        ]
+      },
+      {
+        "id": "split-money",
+        "round": 1,
+        "kind": "feature",
+        "passed": true,
+        "claimed": true,
+        "problems": [
+          "Execution verification: Check \"tests\" failed with exit code 1.\n$ npm test\n\n> project@1.0.0 test\n> node --test\n\n✔ shares sum exactly to amount (0.686459ms)\n✔ every share is a whole number (0.096333ms)\n✔ even split with leftover goes to earlier shares on ties (0.283667ms)\n✔ shares are proportional to weights (0.453875ms)\n✔ c"
+        ],
+        "seconds": 112,
+        "tokens": 436643,
+        "dollars": 0.0257,
+        "agents": [
+          "software engineer (claude-code:haiku)"
+        ]
+      },
+      {
+        "id": "split-money",
+        "round": 2,
+        "kind": "feature",
+        "passed": true,
+        "claimed": true,
+        "seconds": 91,
+        "tokens": 370217,
+        "dollars": 0.0199,
+        "agents": [
+          "software engineer (claude-code:haiku)"
+        ]
+      },
+      {
+        "id": "split-money",
+        "round": 3,
+        "kind": "feature",
+        "passed": true,
+        "claimed": true,
+        "seconds": 75,
+        "tokens": 205446,
+        "dollars": 0.0145,
+        "agents": [
+          "backend engineer (claude-code:haiku)"
+        ]
+      },
+      {
+        "id": "file-store",
+        "round": 1,
+        "kind": "feature",
+        "passed": true,
+        "claimed": true,
+        "seconds": 71,
+        "tokens": 408174,
+        "dollars": 0.0188,
+        "agents": [
+          "backend engineer (claude-code:haiku)",
+          "backend engineer (claude-code:haiku)"
+        ]
+      },
+      {
+        "id": "file-store",
+        "round": 2,
+        "kind": "feature",
+        "passed": true,
+        "claimed": true,
+        "seconds": 83,
+        "tokens": 369563,
+        "dollars": 0.0203,
+        "agents": [
+          "backend engineer (claude-code:haiku)",
+          "backend engineer (claude-code:haiku)"
+        ]
+      },
+      {
+        "id": "file-store",
+        "round": 3,
+        "kind": "feature",
+        "passed": true,
+        "claimed": true,
+        "seconds": 77,
+        "tokens": 283201,
+        "dollars": 0.0174,
+        "agents": [
+          "backend engineer (claude-code:haiku)",
+          "backend reviewer (claude-code:haiku)"
+        ]
+      },
+      {
+        "id": "orders-page",
+        "round": 1,
+        "kind": "front end and back end",
+        "passed": true,
+        "claimed": true,
+        "seconds": 110,
+        "tokens": 565727,
+        "dollars": 0.0319,
+        "agents": [
+          "backend engineer (claude-code:haiku)",
+          "frontend engineer (claude-code:haiku)",
+          "backend engineer (claude-code:haiku)"
+        ]
+      },
+      {
+        "id": "orders-page",
+        "round": 2,
+        "kind": "front end and back end",
+        "passed": true,
+        "claimed": true,
+        "seconds": 127,
+        "tokens": 412876,
+        "dollars": 0.0266,
+        "agents": [
+          "backend developer (claude-code:haiku)",
+          "fullstack developer (claude-code:haiku)"
+        ]
+      },
+      {
+        "id": "orders-page",
+        "round": 3,
+        "kind": "front end and back end",
+        "passed": false,
+        "claimed": true,
+        "failure": "hidden tests: page",
+        "seconds": 94,
+        "tokens": 295983,
+        "dollars": 0.0179,
+        "agents": [
+          "fullstack engineer (claude-code:haiku)"
+        ]
+      },
+      {
+        "id": "slow-duplicates",
+        "round": 1,
+        "kind": "performance",
+        "passed": true,
+        "claimed": true,
+        "problems": [
+          "Execution verification: Check \"tests\" failed with exit code 1.\n$ npm test\n\n> project@1.0.0 test\n> node --test\n\n✔ finds pairs (0.616833ms)\n✔ matches brute-force reference on random small inputs (5.750625ms)\n✖ handles 200,000 words with few matching pairs within 2000 ms (138.299417ms)\nℹ tests 3\nℹ suites 0\nℹ pass 2\nℹ fail 1\nℹ"
+        ],
+        "seconds": 62,
+        "tokens": 244729,
+        "dollars": 0.0149,
+        "agents": [
+          "javascript engineer (claude-code:haiku)"
+        ]
+      },
+      {
+        "id": "slow-duplicates",
+        "round": 2,
+        "kind": "performance",
+        "passed": true,
+        "claimed": true,
+        "seconds": 34,
+        "tokens": 145065,
+        "dollars": 0.0078,
+        "agents": [
+          "software engineer (claude-code:haiku)"
+        ]
+      },
+      {
+        "id": "slow-duplicates",
+        "round": 3,
+        "kind": "performance",
+        "passed": true,
+        "claimed": true,
+        "problems": [
+          "Execution verification: Check \"tests\" failed with exit code 1.\ngSubtests (node:internal/test_runner/test:1018:18)\n      at Test.postRun (node:internal/test_runner/test:1588:19)\n      at Test.run (node:internal/test_runner/test:1511:12)\n      at async Test.processPendingSubtests (node:internal/test_runner/test:1018:7) {\n   "
+        ],
+        "seconds": 94,
+        "tokens": 332278,
+        "dollars": 0.02,
+        "agents": [
+          "software engineer (claude-code:haiku)"
+        ]
+      },
+      {
+        "id": "write-tests",
+        "round": 1,
+        "kind": "tests",
+        "passed": true,
+        "claimed": true,
+        "seconds": 29,
+        "tokens": 162651,
+        "dollars": 0.0072,
+        "agents": [
+          "test engineer (claude-code:haiku)"
+        ]
+      },
+      {
+        "id": "write-tests",
+        "round": 2,
+        "kind": "tests",
+        "passed": true,
+        "claimed": true,
+        "seconds": 26,
+        "tokens": 130463,
+        "dollars": 0.0069,
+        "agents": [
+          "test engineer (claude-code:haiku)"
+        ]
+      },
+      {
+        "id": "write-tests",
+        "round": 3,
+        "kind": "tests",
+        "passed": true,
+        "claimed": true,
+        "seconds": 34,
+        "tokens": 122568,
+        "dollars": 0.007,
+        "agents": [
+          "test engineer (claude-code:haiku)"
+        ]
+      },
+      {
+        "id": "spreadsheet",
+        "round": 1,
+        "kind": "hard",
+        "passed": true,
+        "claimed": true,
+        "seconds": 365,
+        "tokens": 736213,
+        "dollars": 0.0707,
+        "agents": [
+          "backend engineer (claude-code:haiku)",
+          "backend engineer (claude-code:haiku)"
+        ]
+      },
+      {
+        "id": "spreadsheet",
+        "round": 2,
+        "kind": "hard",
+        "passed": false,
+        "claimed": true,
+        "failure": "hidden tests: syntax",
+        "seconds": 307,
+        "tokens": 594979,
+        "dollars": 0.0567,
+        "agents": [
+          "software engineer (claude-code:haiku)"
+        ]
+      },
+      {
+        "id": "spreadsheet",
+        "round": 3,
+        "kind": "hard",
+        "passed": false,
+        "claimed": true,
+        "failure": "hidden tests: changes and circles",
+        "seconds": 542,
+        "tokens": 2166952,
+        "dollars": 0.1301,
+        "agents": [
+          "backend engineer (claude-code:haiku)",
+          "backend engineer (claude-code:haiku)",
+          "backend engineer (claude-code:haiku)"
+        ]
+      },
+      {
+        "id": "cron",
+        "round": 1,
+        "kind": "hard",
+        "passed": true,
+        "claimed": true,
+        "problems": [
+          "Execution verification: Check \"tests\" failed with exit code 1.\n$ npm test\n\n> project@1.0.0 test\n> node --test\n\n✔ returns the next whole minute strictly after the given time (1.278333ms)\n✔ never returns the after time itself (0.13225ms)\n✔ result has zero seconds and milliseconds (0.0555ms)\n✔ steps on * and ranges (0.053125m",
+          "Execution verification: Check \"tests\" failed with exit code 1.\n$ npm test\n\n> project@1.0.0 test\n> node --test\n\n✔ returns the next whole minute strictly after the given time (1.5385ms)\n✔ never returns the after time itself (0.143708ms)\n✔ result has zero seconds and milliseconds (0.050875ms)\n✔ steps on * and ranges (0.054333"
+        ],
+        "seconds": 207,
+        "tokens": 749459,
+        "dollars": 0.0465,
+        "agents": [
+          "backend engineer (claude-code:haiku)"
+        ]
+      },
+      {
+        "id": "cron",
+        "round": 2,
+        "kind": "hard",
+        "passed": true,
+        "claimed": false,
+        "problems": [
+          "Execution verification: Check \"tests\" failed with exit code 1.\n  at Test.runInAsyncScope (node:internal/test_runner/test:896:14)\n      at Test.run (node:internal/test_runner/test:1446:25)\n      at Test.processPendingSubtests (node:internal/test_runner/test:1018:18)\n      at Test.postRun (node:internal/test_runner/test:1588",
+          "Agent assignment: Claude Code finished without changing any file. Edit the files that REQ-01 needs."
+        ],
+        "seconds": 183,
+        "tokens": 619975,
+        "dollars": 0.0383,
+        "agents": [
+          "software engineer (claude-code:haiku)"
+        ]
+      },
+      {
+        "id": "cron",
+        "round": 3,
+        "kind": "hard",
+        "passed": true,
+        "claimed": true,
+        "seconds": 137,
+        "tokens": 286848,
+        "dollars": 0.026,
+        "agents": [
+          "software engineer (claude-code:haiku)"
+        ]
+      },
+      {
+        "id": "templates",
+        "round": 1,
+        "kind": "hard",
+        "passed": true,
+        "claimed": true,
+        "seconds": 311,
+        "tokens": 613772,
+        "dollars": 0.0583,
+        "agents": [
+          "software engineer (claude-code:haiku)"
+        ]
+      },
+      {
+        "id": "templates",
+        "round": 2,
+        "kind": "hard",
+        "passed": true,
+        "claimed": false,
+        "problems": [
+          "Execution verification: Check \"tests\" failed with exit code 1.\ne next text or tag (0.060333ms)\n✔ {{{ }}} tags and string arguments containing braces (0.042834ms)\n✔ syntax errors are SyntaxError with the line of the wrong tag (0.266291ms)\n✔ compile errors are raised by compile, not by render (0.095083ms)\nℹ tests 21\nℹ suites",
+          "tests: tests failed with exit code 1."
+        ],
+        "seconds": 400,
+        "tokens": 1063904,
+        "dollars": 0.0816,
+        "agents": [
+          "software engineer (claude-code:haiku)"
+        ]
+      },
+      {
+        "id": "templates",
+        "round": 3,
+        "kind": "hard",
+        "passed": true,
+        "claimed": false,
+        "problems": [
+          "Execution verification: Check \"tests\" failed with exit code 1.\nf arrays and texts (0.054833ms)\n✔ {{this}} and names in data (0.0295ms)\n✔ ../ goes to the data outside of the current block and can be repeated (0.206667ms)\n✔ if: null, undefined, false, 0, empty text and empty array count as no (0.1425ms)\n✔ if with else if and",
+          "Execution verification: Check \"tests\" failed with exit code 1.\nf arrays and texts (0.054833ms)\n✔ {{this}} and names in data (0.0295ms)\n✔ ../ goes to the data outside of the current block and can be repeated (0.206667ms)\n✔ if: null, undefined, false, 0, empty text and empty array count as no (0.1425ms)\n✔ if with else if and",
+          "Execution verification: Check \"tests\" failed with exit code 1.\nrays and texts (0.043125ms)\n✔ {{this}} and names in data (0.020833ms)\n✔ ../ goes to the data outside of the current block and can be repeated (0.146625ms)\n✔ if: null, undefined, false, 0, empty text and empty array count as no (0.106166ms)\n✔ if with else if and",
+          "Execution verification: Check \"tests\" failed with exit code 1.\nrays and texts (0.043125ms)\n✔ {{this}} and names in data (0.020833ms)\n✔ ../ goes to the data outside of the current block and can be repeated (0.146625ms)\n✔ if: null, undefined, false, 0, empty text and empty array count as no (0.106166ms)\n✔ if with else if and",
+          "Integration conflict: Both sides changed src/template.js.\n@@@ -323,7 -323,7 +323,11 @@@ export function parse(template, { helpe\n  //   other objects               String(value), e.g. \"[object Object]\"; if that throws\n  //                               (no toString, as with Object.create(null)), \"[object Object]\"\n  //\n++<"
+        ],
+        "seconds": 460,
+        "tokens": 1804670,
+        "dollars": 0.1161,
+        "agents": [
+          "javascript engineer (claude-code:haiku)",
+          "javascript engineer (claude-code:haiku)"
+        ]
+      }
+    ]
+  },
+  {
+    "date": "2026-12-29",
+    "with": "the agent alone",
+    "agent": "claude-code",
+    "model": "haiku",
+    "results": [
+      {
+        "id": "fix-date-range",
+        "round": 1,
+        "kind": "bug",
+        "passed": true,
+        "claimed": true,
+        "seconds": 15,
+        "tokens": 46362,
+        "dollars": 0.003
+      },
+      {
+        "id": "fix-date-range",
+        "round": 2,
+        "kind": "bug",
+        "passed": true,
+        "claimed": true,
+        "seconds": 18,
+        "tokens": 74590,
+        "dollars": 0.004
+      },
+      {
+        "id": "fix-date-range",
+        "round": 3,
+        "kind": "bug",
+        "passed": true,
+        "claimed": true,
+        "seconds": 21,
+        "tokens": 89440,
+        "dollars": 0.0046
+      },
+      {
+        "id": "parse-csv",
+        "round": 1,
+        "kind": "feature",
+        "passed": true,
+        "claimed": true,
+        "seconds": 26,
+        "tokens": 65801,
+        "dollars": 0.005
+      },
+      {
+        "id": "parse-csv",
+        "round": 2,
+        "kind": "feature",
+        "passed": true,
+        "claimed": true,
+        "seconds": 25,
+        "tokens": 67389,
+        "dollars": 0.0054
+      },
+      {
+        "id": "parse-csv",
+        "round": 3,
+        "kind": "feature",
+        "passed": true,
+        "claimed": true,
+        "seconds": 23,
+        "tokens": 76206,
+        "dollars": 0.0048
+      },
+      {
+        "id": "cache-with-expiry",
+        "round": 1,
+        "kind": "feature",
+        "passed": true,
+        "claimed": true,
+        "seconds": 26,
+        "tokens": 54036,
+        "dollars": 0.0051
+      },
+      {
+        "id": "cache-with-expiry",
+        "round": 2,
+        "kind": "feature",
+        "passed": true,
+        "claimed": true,
+        "seconds": 21,
+        "tokens": 52961,
+        "dollars": 0.0047
+      },
+      {
+        "id": "cache-with-expiry",
+        "round": 3,
+        "kind": "feature",
+        "passed": true,
+        "claimed": true,
+        "seconds": 16,
+        "tokens": 50134,
+        "dollars": 0.0037
+      },
+      {
+        "id": "rename-everywhere",
+        "round": 1,
+        "kind": "refactoring",
+        "passed": true,
+        "claimed": true,
+        "seconds": 19,
+        "tokens": 90134,
+        "dollars": 0.0043
+      },
+      {
+        "id": "rename-everywhere",
+        "round": 2,
+        "kind": "refactoring",
+        "passed": true,
+        "claimed": true,
+        "seconds": 15,
+        "tokens": 77289,
+        "dollars": 0.0039
+      },
+      {
+        "id": "rename-everywhere",
+        "round": 3,
+        "kind": "refactoring",
+        "passed": true,
+        "claimed": true,
+        "seconds": 14,
+        "tokens": 73882,
+        "dollars": 0.0035
+      },
+      {
+        "id": "command-options",
+        "round": 1,
+        "kind": "feature",
+        "passed": true,
+        "claimed": true,
+        "seconds": 20,
+        "tokens": 75453,
+        "dollars": 0.0045
+      },
+      {
+        "id": "command-options",
+        "round": 2,
+        "kind": "feature",
+        "passed": true,
+        "claimed": true,
+        "seconds": 31,
+        "tokens": 111779,
+        "dollars": 0.0067
+      },
+      {
+        "id": "command-options",
+        "round": 3,
+        "kind": "feature",
+        "passed": true,
+        "claimed": true,
+        "seconds": 35,
+        "tokens": 143044,
+        "dollars": 0.0084
+      },
+      {
+        "id": "api-pages",
+        "round": 1,
+        "kind": "backend",
+        "passed": true,
+        "claimed": true,
+        "seconds": 22,
+        "tokens": 67263,
+        "dollars": 0.0048
+      },
+      {
+        "id": "api-pages",
+        "round": 2,
+        "kind": "backend",
+        "passed": true,
+        "claimed": true,
+        "seconds": 23,
+        "tokens": 56535,
+        "dollars": 0.0053
+      },
+      {
+        "id": "api-pages",
+        "round": 3,
+        "kind": "backend",
+        "passed": true,
+        "claimed": true,
+        "seconds": 17,
+        "tokens": 49825,
+        "dollars": 0.004
+      },
+      {
+        "id": "limited-queue",
+        "round": 1,
+        "kind": "bug",
+        "passed": true,
+        "claimed": true,
+        "seconds": 19,
+        "tokens": 65663,
+        "dollars": 0.0044
+      },
+      {
+        "id": "limited-queue",
+        "round": 2,
+        "kind": "bug",
+        "passed": true,
+        "claimed": true,
+        "seconds": 18,
+        "tokens": 63028,
+        "dollars": 0.0041
+      },
+      {
+        "id": "limited-queue",
+        "round": 3,
+        "kind": "bug",
+        "passed": true,
+        "claimed": true,
+        "seconds": 17,
+        "tokens": 64367,
+        "dollars": 0.0041
+      },
+      {
+        "id": "split-money",
+        "round": 1,
+        "kind": "feature",
+        "passed": true,
+        "claimed": true,
+        "seconds": 29,
+        "tokens": 73566,
+        "dollars": 0.0058
+      },
+      {
+        "id": "split-money",
+        "round": 2,
+        "kind": "feature",
+        "passed": true,
+        "claimed": true,
+        "seconds": 36,
+        "tokens": 91477,
+        "dollars": 0.0071
+      },
+      {
+        "id": "split-money",
+        "round": 3,
+        "kind": "feature",
+        "passed": true,
+        "claimed": true,
+        "seconds": 34,
+        "tokens": 122024,
+        "dollars": 0.0069
+      },
+      {
+        "id": "file-store",
+        "round": 1,
+        "kind": "feature",
+        "passed": true,
+        "claimed": true,
+        "seconds": 34,
+        "tokens": 120704,
+        "dollars": 0.0073
+      },
+      {
+        "id": "file-store",
+        "round": 2,
+        "kind": "feature",
+        "passed": true,
+        "claimed": true,
+        "seconds": 22,
+        "tokens": 67831,
+        "dollars": 0.0051
+      },
+      {
+        "id": "file-store",
+        "round": 3,
+        "kind": "feature",
+        "passed": true,
+        "claimed": true,
+        "seconds": 24,
+        "tokens": 67507,
+        "dollars": 0.0051
+      },
+      {
+        "id": "orders-page",
+        "round": 1,
+        "kind": "front end and back end",
+        "passed": true,
+        "claimed": true,
+        "seconds": 39,
+        "tokens": 100259,
+        "dollars": 0.0086
+      },
+      {
+        "id": "orders-page",
+        "round": 2,
+        "kind": "front end and back end",
+        "passed": true,
+        "claimed": true,
+        "seconds": 36,
+        "tokens": 112529,
+        "dollars": 0.0082
+      },
+      {
+        "id": "orders-page",
+        "round": 3,
+        "kind": "front end and back end",
+        "passed": true,
+        "claimed": true,
+        "seconds": 42,
+        "tokens": 126774,
+        "dollars": 0.0096
+      },
+      {
+        "id": "slow-duplicates",
+        "round": 1,
+        "kind": "performance",
+        "passed": true,
+        "claimed": true,
+        "seconds": 30,
+        "tokens": 148953,
+        "dollars": 0.0067
+      },
+      {
+        "id": "slow-duplicates",
+        "round": 2,
+        "kind": "performance",
+        "passed": true,
+        "claimed": true,
+        "seconds": 26,
+        "tokens": 96918,
+        "dollars": 0.0055
+      },
+      {
+        "id": "slow-duplicates",
+        "round": 3,
+        "kind": "performance",
+        "passed": true,
+        "claimed": true,
+        "seconds": 26,
+        "tokens": 98788,
+        "dollars": 0.0057
+      },
+      {
+        "id": "write-tests",
+        "round": 1,
+        "kind": "tests",
+        "passed": true,
+        "claimed": true,
+        "seconds": 13,
+        "tokens": 36334,
+        "dollars": 0.0031
+      },
+      {
+        "id": "write-tests",
+        "round": 2,
+        "kind": "tests",
+        "passed": true,
+        "claimed": true,
+        "seconds": 16,
+        "tokens": 64577,
+        "dollars": 0.0039
+      },
+      {
+        "id": "write-tests",
+        "round": 3,
+        "kind": "tests",
+        "passed": true,
+        "claimed": true,
+        "seconds": 16,
+        "tokens": 51393,
+        "dollars": 0.0037
+      },
+      {
+        "id": "spreadsheet",
+        "round": 1,
+        "kind": "hard",
+        "passed": true,
+        "claimed": true,
+        "seconds": 247,
+        "tokens": 512989,
+        "dollars": 0.0478
+      },
+      {
+        "id": "spreadsheet",
+        "round": 2,
+        "kind": "hard",
+        "passed": true,
+        "claimed": true,
+        "seconds": 223,
+        "tokens": 586818,
+        "dollars": 0.0453
+      },
+      {
+        "id": "spreadsheet",
+        "round": 3,
+        "kind": "hard",
+        "passed": true,
+        "claimed": true,
+        "seconds": 283,
+        "tokens": 520731,
+        "dollars": 0.054
+      },
+      {
+        "id": "cron",
+        "round": 1,
+        "kind": "hard",
+        "passed": true,
+        "claimed": true,
+        "seconds": 82,
+        "tokens": 146329,
+        "dollars": 0.0153
+      },
+      {
+        "id": "cron",
+        "round": 2,
+        "kind": "hard",
+        "passed": true,
+        "claimed": true,
+        "seconds": 74,
+        "tokens": 120543,
+        "dollars": 0.0146
+      },
+      {
+        "id": "cron",
+        "round": 3,
+        "kind": "hard",
+        "passed": true,
+        "claimed": true,
+        "seconds": 90,
+        "tokens": 163114,
+        "dollars": 0.0176
+      },
+      {
+        "id": "templates",
+        "round": 1,
+        "kind": "hard",
+        "passed": true,
+        "claimed": true,
+        "seconds": 283,
+        "tokens": 801140,
+        "dollars": 0.0565
+      },
+      {
+        "id": "templates",
+        "round": 2,
+        "kind": "hard",
+        "passed": true,
+        "claimed": true,
+        "seconds": 289,
+        "tokens": 803086,
+        "dollars": 0.0571
+      },
+      {
+        "id": "templates",
+        "round": 3,
+        "kind": "hard",
+        "passed": true,
+        "claimed": true,
+        "seconds": 235,
+        "tokens": 607287,
+        "dollars": 0.0463
+      }
+    ]
+  }
+]
