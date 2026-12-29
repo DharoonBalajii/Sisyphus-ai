@@ -5,7 +5,7 @@ public struct MainView: View {
     @Bindable var store: RunStore
     /// Nil shows the form for a new run.
     @ViewState private var selection: Run.ID?
-    @ViewState private var request = ""
+    @ViewState private var task = RunTask()
 
     public init(store: RunStore, selection: Run.ID? = nil) {
         self.store = store
@@ -31,9 +31,15 @@ public struct MainView: View {
             .navigationSplitViewColumnWidth(min: 200, ideal: 240, max: 340)
         } detail: {
             if let selection, let run = store.run(selection) {
-                RunView(run: run) { store.stop() }
+                RunView(
+                    run: run,
+                    canContinue: !store.isBusy,
+                    onStop: { store.stop() },
+                    onContinue: { if let next = store.resume(run.id) { self.selection = next } },
+                    onAnswer: { store.answer(with: $0) }
+                )
             } else {
-                NewRunView(store: store, request: $request) { selection = $0 }
+                NewRunView(store: store, task: $task) { selection = $0 }
             }
         }
         .frame(minWidth: 820, minHeight: 560)
@@ -76,6 +82,8 @@ struct RunState {
 extension Run {
     var state: RunState {
         switch (phase, result?.verdict) {
+        case (.running, _) where pendingPlan != nil:
+            RunState(title: "Waiting for your answer", symbol: "questionmark.circle.fill", color: .orange)
         case (.running, _):
             RunState(title: operation?.requirements.isEmpty == false ? "Working" : "Planning", symbol: "circle.dotted", color: .accentColor)
         case (.stopping, _): RunState(title: "Stopping", symbol: "stop.circle", color: .secondary)

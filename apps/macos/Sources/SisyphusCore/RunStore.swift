@@ -45,6 +45,7 @@ public final class RunStore {
             guard run.isBusy else { return run }
             var run = run
             run.phase = .finished
+            run.pendingPlan = nil
             run.problem = "Sisyphus was closed during this run."
             return run
         }
@@ -82,20 +83,42 @@ public final class RunStore {
         settings.agents = installedAgents.map(\.id).filter { $0 == id ? used : selected.contains($0) }
     }
 
-    public func canStart(request: String) -> Bool {
-        let length = request.trimmingCharacters(in: .whitespacesAndNewlines).count
-        return !isBusy && command != nil && project != nil && !selectedAgents.isEmpty && (3...20_000).contains(length)
+    public func canStart(_ task: RunTask) -> Bool {
+        !isBusy && command != nil && project != nil && !selectedAgents.isEmpty && task.isComplete
     }
 
     @discardableResult
-    public func start(request: String) -> Run.ID? {
-        guard canStart(request: request), let command, let project else { return nil }
-        let request = request.trimmingCharacters(in: .whitespacesAndNewlines)
-        let run = Run(request: request, project: project)
+    public func start(_ task: RunTask) -> Run.ID? {
+        guard canStart(task), let project else { return nil }
+        return begin(Run(request: task.title, project: project), settings.arguments(project: project, task: task, agents: selectedAgents))
+    }
+
+    /// Continues a run from its plan and its finished work.
+    @discardableResult
+    public func resume(_ id: Run.ID) -> Run.ID? {
+        guard !isBusy, let earlier = run(id), earlier.canContinue, let operation = earlier.operation?.id else { return nil }
+        let folder = earlier.project.path(percentEncoded: false)
+        return begin(
+            Run(request: earlier.request, project: earlier.project),
+            ["resume", "--events", "--stop-with-input", "--repo=\(folder)", "--", operation]
+        )
+    }
+
+    /// Starts the work with a plan that may have been changed, or ends the run when there is none.
+    public func answer(with plan: Plan?) {
+        guard let run = runs.first, run.phase == .running, run.pendingPlan != nil else { return }
+        guard var line = try? JSONEncoder().encode(plan.map(PlanAnswer.start) ?? .decline) else { return }
+        line.append(0x0A)
+        change(run.id) { $0.pendingPlan = nil }
+        child?.send(line)
+    }
+
+    private func begin(_ run: Run, _ arguments: [String]) -> Run.ID? {
+        guard let command else { return nil }
         runs = Array(([run] + runs).prefix(Self.keptRuns))
         save()
         do {
-            let child = try command.start(settings.arguments(project: project, request: request, agents: selectedAgents))
+            let child = try command.start(arguments)
             self.child = child
             following = Task { await self.follow(child, run: run.id) }
         } catch {
@@ -107,7 +130,10 @@ public final class RunStore {
     /// Closing its input makes the command stop its agents and remove its temporary folder.
     public func stop() {
         guard let run = runs.first, run.phase == .running else { return }
-        change(run.id) { $0.phase = .stopping }
+        change(run.id) {
+            $0.phase = .stopping
+            $0.pendingPlan = nil
+        }
         child?.closeInput()
     }
 
@@ -157,6 +183,7 @@ public final class RunStore {
     private func finish(_ id: Run.ID, problem: String) {
         change(id) { run in
             run.phase = .finished
+            run.pendingPlan = nil
             if run.result == nil && run.problem == nil { run.problem = problem }
         }
         child = nil

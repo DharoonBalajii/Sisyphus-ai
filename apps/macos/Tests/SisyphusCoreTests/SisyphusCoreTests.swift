@@ -8,23 +8,29 @@ private let operation = """
 "agents":[{"id":"a1","role":"backend","model":"Codex","requirementIds":["REQ-01"],"activityDetail":"Editing"}],\
 "safety":{"status":"passed","findings":0},"evidence":[{"check":"npm test","outcome":"failed","detail":"1 failed"}]}
 """
-private let started = #"{"type":"started","agents":["Codex"]}"#
+private let started = #"{"type":"started","agents":["Codex"],"verify":["npm test"]}"#
+private let plan = Plan(specification: "x", requirements: [
+    .init(id: "REQ-01", title: "First", acceptanceCriteria: ["done"], specialistRole: "backend"),
+    .init(id: "REQ-02", title: "Second", acceptanceCriteria: ["done"], specialistRole: "frontend", dependsOn: ["REQ-01"], difficulty: .hard),
+])
 private let progress = """
 {"type":"progress","event":{"id":"e1","taskId":"t","type":"PLANNED","occurredAt":"2026-01-01T10:20:30.456Z","summary":"One\u{2028}line","payloadDigest":"0"},"operation":\(operation)}
 """
 private func finished(_ verdict: String) -> String {
-    #"{"type":"finished","verdict":"\#(verdict)","seconds":12.5,"tokens":3,"branch":"sisyphus/x","leftOut":[],"operation":\#(operation)}"#
+    #"{"type":"finished","verdict":"\#(verdict)","seconds":12.5,"tokens":3,"dollars":null,"branch":"sisyphus/x","leftOut":[],"resumable":\#(verdict == "stopped"),"pullRequest":null,"publishingProblem":null,"operation":\#(operation)}"#
 }
 
 @Suite struct Messages {
     @Test func readsEveryKindOfLine() throws {
-        #expect(RunMessage.read(line: Data(started.utf8)) == .started(agents: ["Codex"]))
+        #expect(RunMessage.read(line: Data(started.utf8)) == .started(agents: ["Codex"], checks: ["npm test"]))
         guard case .progress(let entry, let state)? = RunMessage.read(line: Data(progress.utf8)) else { Issue.record("no progress"); return }
         #expect(entry.summary == "One\u{2028}line")
         #expect(entry.occurredAt.timeIntervalSince1970.truncatingRemainder(dividingBy: 1) > 0.4)
         #expect(state.requirements.first?.status == .inProgress)
         guard case .finished(let result, _)? = RunMessage.read(line: Data(finished("needs-attention").utf8)) else { Issue.record("no result"); return }
         #expect(result.verdict == .needsAttention)
+        let asked = Data(#"{"type":"plan","problem":"No","plan":\#(String(decoding: try JSONEncoder().encode(plan), as: UTF8.self))}"#.utf8)
+        #expect(RunMessage.read(line: asked) == .plan(PendingPlan(plan: plan, problem: "No")))
         #expect(RunMessage.read(line: Data(#"{"type":"failed","message":"No"}"#.utf8)) == .failed("No"))
         #expect(RunMessage.read(line: Data("(node) Warning".utf8)) == nil)
     }
@@ -70,11 +76,43 @@ private func finished(_ verdict: String) -> String {
         settings.setup = "npm ci"
         settings.tokenLimit = 5_000
         settings.skills = false
-        #expect(settings.arguments(project: URL(filePath: "/tmp/my project"), request: "--Add it", agents: ["codex", "opencode"]) == [
+        #expect(settings.arguments(project: URL(filePath: "/tmp/my project"), task: RunTask(request: "--Add it"), agents: ["codex", "opencode"]) == [
             "run", "--events", "--stop-with-input", "--repo=/tmp/my project", "--agent=codex,opencode",
-            "--setup=npm ci", "--verify=npm test", "--verify=npm run lint", "--max-parallel=4", "--max-tokens=5000", "--no-skills",
+            "--setup=npm ci", "--verify=npm test", "--verify=npm run lint", "--max-parallel=4", "--max-tokens=5000", "--no-skills", "--approve",
             "--", "--Add it",
         ])
+    }
+
+    @Test func passesCostModelsIsolationAndGitHub() {
+        var settings = RunSettings()
+        settings.costLimit = 1.5
+        settings.models = "codex=small,large"
+        settings.isolate = true
+        settings.pullRequest = true
+        let start = ["--events", "--stop-with-input", "--repo=/p", "--agent=codex", "--max-parallel=4", "--max-cost=1.5", "--model=codex=small,large", "--isolation=system"]
+        #expect(settings.arguments(project: URL(filePath: "/p"), task: RunTask(.issue, number: 12), agents: ["codex"])
+            == ["run"] + start + ["--approve", "--pull-request", "--issue=12", "--"])
+        #expect(settings.arguments(project: URL(filePath: "/p"), task: RunTask(.pullRequest, number: 7, request: "Keep it small"), agents: ["codex"])
+            == ["repair"] + start + ["--", "7", "Keep it small"])
+        #expect(!RunTask(.issue, request: "No number").isComplete)
+        #expect(RunTask(.issue, number: 12, request: "More").title == "Issue #12: More")
+    }
+
+    @Test func readsSettingsOfAnOlderVersion() throws {
+        let old = Data(#"{"checks":"npm test","setup":"","parallelAgents":2,"skills":false}"#.utf8)
+        let settings = try JSONDecoder().decode(RunSettings.self, from: old)
+        #expect(settings.checks == "npm test" && settings.parallelAgents == 2 && !settings.skills && settings.showPlan && !settings.isolate)
+    }
+
+    @Test func aRemovedPackageHoldsNobodyUp() {
+        var changed = plan
+        changed.remove("REQ-01")
+        #expect(changed.requirements.map(\.dependsOn) == [[]])
+        #expect(changed.isComplete)
+        var second = changed.requirements[0]
+        second.acceptanceCriteria = []
+        changed.update(second)
+        #expect(!changed.isComplete)
     }
 
     @Test func quotesTheProjectInTheCommandToCopy() {
@@ -95,10 +133,10 @@ private func finished(_ verdict: String) -> String {
         #expect(store.installedAgents.map(\.id) == ["codex", "opencode"])
         store.setAgent("opencode", used: false)
         #expect(store.selectedAgents == ["codex"])
-        #expect(!store.canStart(request: "ab"))
-        let id = try #require(store.start(request: " Add a page "))
+        #expect(!store.canStart(RunTask(request: "ab")))
+        let id = try #require(store.start(RunTask(request: " Add a page ")))
         #expect(store.isBusy)
-        #expect(store.start(request: "A second one") == nil)
+        #expect(store.start(RunTask(request: "A second one")) == nil)
         await store.ended()
 
         let run = try #require(store.run(id))
@@ -120,13 +158,13 @@ private func finished(_ verdict: String) -> String {
         setup.store.setAgent("codex", used: false)
         setup.store.setAgent("opencode", used: false)
         #expect(setup.store.selectedAgents.isEmpty)
-        #expect(!setup.store.canStart(request: "Add a page"))
+        #expect(!setup.store.canStart(RunTask(request: "Add a page")))
     }
 
     @Test func stopsARunByClosingItsInput() async throws {
         let setup = try await Setup(run: "say(\(quoted(started))); process.stdin.on('end', () => { say(\(quoted(finished("stopped")))); process.exit(1); }).resume();")
         defer { setup.remove() }
-        let id = try #require(setup.store.start(request: "Wait for me"))
+        let id = try #require(setup.store.start(RunTask(request: "Wait for me")))
         while setup.store.run(id)?.agents.isEmpty == true { try await Task.sleep(for: .milliseconds(20)) }
         setup.store.stop()
         #expect(setup.store.run(id)?.phase == .stopping)
@@ -134,10 +172,38 @@ private func finished(_ verdict: String) -> String {
         #expect(setup.store.run(id)?.result?.verdict == .stopped)
     }
 
+    @Test func asksAboutThePlanAndContinuesLater() async throws {
+        let asked = #"{"type":"plan","problem":null,"plan":\#(String(decoding: try JSONEncoder().encode(plan), as: UTF8.self))}"#
+        let setup = try await Setup(run: """
+        if (process.argv[2] === 'resume') { process.stderr.write(process.argv.slice(2).join(' ')); process.exit(1); }
+        say(\(quoted(started))); say(\(quoted(asked)));
+        require('node:readline').createInterface({ input: process.stdin }).once('line', (line) => {
+          const answer = JSON.parse(line);
+          if (answer.type === 'start' && answer.plan.requirements.length === 1) say(\(quoted(finished("stopped"))));
+          process.exit(1);
+        });
+        """)
+        defer { setup.remove() }
+        let store = setup.store
+        let id = try #require(store.start(RunTask(request: "Add a page")))
+        while store.run(id)?.pendingPlan == nil && store.isBusy { try await Task.sleep(for: .milliseconds(20)) }
+        #expect(store.run(id)?.checks == ["npm test"])
+        var smaller = try #require(store.run(id)?.pendingPlan?.plan)
+        smaller.remove("REQ-02")
+        store.answer(with: smaller)
+        await store.ended()
+        #expect(store.run(id)?.pendingPlan == nil)
+        #expect(store.run(id)?.canContinue == true)
+        let next = try #require(store.resume(id))
+        await store.ended()
+        #expect(store.run(next)?.problem?.hasPrefix("resume --events --stop-with-input --repo=") == true)
+        #expect(store.run(next)?.problem?.hasSuffix(" -- run-1") == true)
+    }
+
     @Test func saysWhyARunHasNoResult() async throws {
         let setup = try await Setup(run: "process.stderr.write('sisyphus: it broke'); process.exitCode = 3;")
         defer { setup.remove() }
-        let id = try #require(setup.store.start(request: "Add a page"))
+        let id = try #require(setup.store.start(RunTask(request: "Add a page")))
         await setup.store.ended()
         #expect(setup.store.run(id)?.problem == "sisyphus: it broke")
         #expect(setup.store.run(id)?.result == nil)
