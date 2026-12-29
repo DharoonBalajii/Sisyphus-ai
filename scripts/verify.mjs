@@ -46,7 +46,12 @@ run(pnpm, ["build"]);
 if (committedPluginScripts !== (await pluginScripts())) {
   throw new Error("The scripts in plugins/ were older than their source. The build has updated them: commit them too.");
 }
-run(pnpm, ["--filter", "@sisyphus/desktop", "package:dir"]);
-run(pnpm, ["--filter", "@sisyphus/desktop", "smoke:packaged-worker"]);
+// A pull request checks the app on Windows and leaves this part out.
+if (!process.argv.includes("--code-only")) {
+  run(pnpm, ["--filter", "@sisyphus/desktop", "package:dir"]);
+  run(pnpm, ["--filter", "@sisyphus/desktop", "smoke:packaged-worker"]);
+  // Linux needs a screen for this one.
+  if (process.platform !== "linux") run(pnpm, ["--filter", "@sisyphus/desktop", "smoke:packaged-app"]);
+}
 
 process.stdout.write("Sisyphus verification passed.\n");

@@ -1,0 +1,53 @@
+name: Windows app
+
+on:
+  workflow_dispatch:
+  pull_request:
+    # Takes many minutes, so only when the app or what is inside it has changed.
+    paths:
+      - .github/workflows/windows-app.yml
+      - apps/desktop/**
+      - apps/orchestrator/**
+      - apps/worker/**
+      - packages/**
+      - pnpm-lock.yaml
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  install-and-start:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - uses: pnpm/action-setup@v6
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - name: Build the installer
+        run: pnpm --filter @sisyphus/desktop package:win
+      - name: Install it
+        shell: pwsh
+        run: |
+          $installer = Get-ChildItem apps/desktop/release/*.exe | Select-Object -First 1
+          $process = Start-Process -Wait -PassThru -FilePath $installer.FullName -ArgumentList "/S", "/D=$env:RUNNER_TEMP\Sisyphus"
+          if ($process.ExitCode -ne 0) { throw "The installer ended with code $($process.ExitCode)." }
+      - name: Start it and finish one run
+        shell: pwsh
+        run: node apps/desktop/scripts/smoke-packaged-app.mjs --app "$env:RUNNER_TEMP\Sisyphus\Sisyphus.exe" --screenshot "$env:RUNNER_TEMP\plan.png"
+      - name: Keep the installer and a picture of the window
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: sisyphus-windows
+          path: |
+            apps/desktop/release/*.exe
+            ${{ runner.temp }}/plan.png
+          retention-days: 7
