@@ -89,12 +89,13 @@ test("reads agents, roles, models and target commands", () => {
     SISYPHUS_AGENT_CONNECTIONS: "opencode, antigravity mine",
     SISYPHUS_AGENT_CUSTOM_CONNECTIONS: '[{"id":"mine","command":"my-agent","arguments":["{prompt}"]}]',
     SISYPHUS_AGENT_ROLE_CONNECTIONS: '{"frontend":"antigravity"}',
-    SISYPHUS_AGENT_MODELS: '{"opencode":"provider/model"}',
+    SISYPHUS_AGENT_MODELS: '{"opencode":"provider/model","antigravity":["small","large"]}',
     SISYPHUS_AGENT_ARGUMENTS: '{"antigravity":["--effort","high"]}',
     SISYPHUS_TARGET_REPOSITORY: "/tmp/project",
     SISYPHUS_TARGET_VERIFY: "npm test ;; npm run lint",
   }));
   assert.deepEqual(configuration.agents?.connections.map((connection) => connection.id), ["opencode", "antigravity", "mine"]);
+  assert.deepEqual(configuration.agents?.models, { opencode: ["provider/model"], antigravity: ["small", "large"] });
   assert.deepEqual(configuration.agents?.extraArguments, { antigravity: ["--effort", "high"] });
   assert.deepEqual(configuration.project?.verify, ["npm test", "npm run lint"]);
 });
@@ -107,4 +108,13 @@ test("refuses settings that name an agent which is not connected, and target com
   assert.throws(() => parseOrchestratorConfiguration(environment({
     SISYPHUS_AGENT_CONNECTIONS: "codex", SISYPHUS_AGENT_MODELS: "{oops",
   })), /SISYPHUS_AGENT_MODELS must be valid JSON/u);
+});
+
+test("refuses a cost limit that could not be kept", () => {
+  const limited = (agents: string, prices = ""): unknown => parseOrchestratorConfiguration(environment({
+    SISYPHUS_AGENT_CONNECTIONS: agents, SISYPHUS_AGENT_PRICES: prices, SISYPHUS_ORCHESTRATOR_MAX_DOLLARS_PER_TASK: "2.5",
+  }));
+  assert.throws(() => limited("claude-code codex"), /Codex yet, because it reports tokens but no price/u);
+  assert.throws(() => limited("aider"), /Aider, because it does not report what it uses/u);
+  assert.doesNotThrow(() => limited("claude-code codex", '{"codex":4}'));
 });

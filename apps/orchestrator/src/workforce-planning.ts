@@ -1,5 +1,4 @@
-import { SpecialistRoleSchema } from "@sisyphus/domain";
-import { z } from "zod";
+import { WorkforcePlanSchema, type WorkforcePlan } from "@sisyphus/ui/contracts";
 import type { PlanInput } from "./specialist-client.js";
 import {
   deriveProductContract,
@@ -8,26 +7,7 @@ import {
   WorkforceShapeError,
 } from "./workforce-policy.js";
 
-const WorkforcePlanSchema = z
-  .object({
-    specification: z.string().trim().min(1).max(4_000),
-    requirements: z
-      .array(
-        z
-          .object({
-            id: z.string().trim().regex(/^REQ-[0-9]{2,3}$/u),
-            title: z.string().trim().min(1).max(240),
-            acceptanceCriteria: z.array(z.string().trim().min(1).max(500)).min(1).max(12),
-            specialistRole: SpecialistRoleSchema,
-            dependsOn: z.array(z.string().trim().regex(/^REQ-[0-9]{2,3}$/u)).max(11).optional(),
-          })
-          .strict(),
-      )
-      .min(1)
-      .max(12),
-  })
-  .strict();
-export type WorkforcePlan = z.infer<typeof WorkforcePlanSchema>;
+export { WorkforcePlanSchema, type WorkforcePlan };
 
 /** Reads the first complete JSON object, so a code fence or a sentence around it does not waste an attempt. */
 export function parseJsonDocument(content: string): unknown {
@@ -84,6 +64,8 @@ export function parseWorkforcePlan(input: {
 
 const dependencyRule =
   "Add dependsOn to a requirement only when it needs files another implementation requirement produces, for example a backend that uses a database schema. Requirements without dependsOn run at the same time, so keep dependencies few and never circular. Review requirements never need dependsOn.";
+const difficultyRule =
+  "Set difficulty to easy for a small change whose solution is obvious, hard for work that needs careful design or touches many parts at once, and normal for everything else. It decides how strong a model gets the work, so do not call everything hard.";
 
 export function planningInstructions(input: PlanInput, maxAgents: number): string {
   return input.project === "existing"
@@ -95,12 +77,16 @@ function existingProjectInstructions(maxAgents: number): string {
   return [
     "You are the Sisyphus engineering HR planner for an existing code repository.",
     "Return only a JSON object, never Markdown.",
-    'Use this exact JSON shape: {"specification":"one concise sentence","requirements":[{"id":"REQ-01","title":"short requirement title","acceptanceCriteria":["verifiable criterion"],"specialistRole":"backend","dependsOn":[]}]}.',
-    `Create no more than ${maxAgents} requirements, and only as many as the change needs. One small change is one requirement.`,
+    'Use this exact JSON shape: {"specification":"one concise sentence","requirements":[{"id":"REQ-01","title":"short requirement title","acceptanceCriteria":["verifiable criterion"],"specialistRole":"backend","difficulty":"easy","dependsOn":[]}]}.',
+    `Create no more than ${maxAgents} requirements, and only as many as the change needs. Every requirement goes to a new agent that has to read the project from the start, which costs time and money.`,
+    "What one developer would finish in one sitting is one requirement. The agent that changes code also writes the tests and the documentation for it, so never make a requirement for the tests or the documentation of another one. A few small files that use each other, such as a function, the page that shows its result and the route that serves it, are also one requirement.",
+    "Split for one reason only: large parts that can be built at the same time, or that are too much for one agent. Steps that have to follow each other in one module, such as reading a formula and then calculating it, stay together, because a second agent would not know what the first one understood.",
     "Split work so that requirements running at the same time do not edit the same files. When two must change the same part of a file, make one depend on the other. Each adding its own line to a shared list, such as routes or exports, is fine without a dependency.",
     dependencyRule,
+    difficultyRule,
+    "Copy names, fields, formats, limits and texts from the request into the criteria without changing them, and never invent one that it leaves open: say that it is open. When two requirements exchange data in a form that the request leaves open, describe the same form in both.",
     "Every acceptance criterion must be checkable by reading the code or running the project's tests. Follow the conventions already used in the repository.",
-    "Roles are lower-case words separated by single spaces or hyphens. Add one reviewer role, such as security reviewer or qa tester, only when the change carries real risk.",
+    "Roles are lower-case words separated by single spaces or hyphens. The role decides whether the agent may change files: end it in engineer, developer or writer for every package that changes something, also when the request is only about tests or documentation, for example test engineer or documentation writer. The project's tests run on the finished work in any case. Add one role that only judges it, ending in reviewer or tester, only when a mistake that tests can miss would do real harm: sign-in, permissions, payments, personal data, deleting or migrating data.",
     "Do not include shell commands, credentials, chain-of-thought, or implementation code.",
   ].join(" ");
 }
@@ -111,8 +97,9 @@ function generatedProjectInstructions(input: PlanInput, maxAgents: number): stri
     "You are the Sisyphus engineering HR planner.",
     "Return only a JSON object, never Markdown.",
     'Use this exact JSON shape: {"specification":"one concise sentence","requirements":[{"id":"REQ-01","title":"short requirement title","acceptanceCriteria":["verifiable criterion"],"specialistRole":"frontend"}]}.',
-    "Every requirement object must include id, title, acceptanceCriteria, and specialistRole using those exact camelCase names. dependsOn is optional.",
+    "Every requirement object must include id, title, acceptanceCriteria, and specialistRole using those exact camelCase names. dependsOn and difficulty are optional.",
     dependencyRule,
+    difficultyRule,
     `Create no more than ${maxAgents} requirements. Treat each requirement as one complete work package for one specialist with independently verifiable acceptance criteria. Do not hire a role without a meaningful, inspectable contribution.`,
     "Convert the request into a concise specification and independently verifiable requirements.",
     "Choose only specialist roles that are necessary. Roles are lower-case words separated by single spaces or hyphens.",

@@ -1,9 +1,11 @@
 import { resolve } from "node:path";
 import { homedir, tmpdir } from "node:os";
 import { z } from "zod";
-import type { CliAgentOptions } from "./connections/cli-client.js";
+import { connectionsWithoutCost, type CliAgentOptions } from "./connections/cli-client.js";
 import { resolveConnections } from "./connections/definitions.js";
+import { isolationKinds, type IsolationKind } from "./isolation.js";
 import type { LocalProjectOptions } from "./local-project-executor.js";
+import { stateFolder } from "./memory/state-folder.js";
 import {
   createOpenRouterTierPolicy,
   type OpenRouterTierPolicy,
@@ -36,11 +38,13 @@ const AgentEnvironmentSchema = z.object({
   SISYPHUS_AGENT_CONNECTIONS: z.string().trim().min(1).max(1_000).optional(),
   SISYPHUS_AGENT_ROLE_CONNECTIONS: z.string().trim().max(10_000).optional(),
   SISYPHUS_AGENT_MODELS: z.string().trim().max(10_000).optional(),
+  SISYPHUS_AGENT_PRICES: z.string().trim().max(10_000).optional(),
   SISYPHUS_AGENT_ARGUMENTS: z.string().trim().max(20_000).optional(),
   SISYPHUS_AGENT_CUSTOM_CONNECTIONS: z.string().trim().max(20_000).optional(),
   SISYPHUS_AGENT_TIMEOUT_MINUTES: z.coerce.number().min(1).max(120).default(20),
   SISYPHUS_AGENT_STALL_MINUTES: z.coerce.number().min(0).max(60).default(5),
   SISYPHUS_AGENT_ENV_PASSTHROUGH: z.string().trim().max(2_000).optional(),
+  SISYPHUS_AGENT_ISOLATION: z.enum(isolationKinds).default("none"),
 });
 
 const RawEnvironmentSchema = z.object({
@@ -52,6 +56,7 @@ const RawEnvironmentSchema = z.object({
   SISYPHUS_ORCHESTRATOR_MAX_PARALLEL_AGENTS: z.coerce.number().int().min(1).max(12).default(4),
   SISYPHUS_ORCHESTRATOR_MAX_PARALLEL_TASKS: z.coerce.number().int().min(1).max(8).default(1),
   SISYPHUS_ORCHESTRATOR_MAX_TOKENS_PER_TASK: z.coerce.number().int().min(1_000).optional(),
+  SISYPHUS_ORCHESTRATOR_MAX_DOLLARS_PER_TASK: z.coerce.number().positive().max(10_000).optional(),
   ...AgentEnvironmentSchema.shape,
   SISYPHUS_TARGET_REPOSITORY: z.string().trim().min(1).optional(),
   SISYPHUS_TARGET_BASE: z.string().trim().min(1).max(250).optional(),
@@ -76,6 +81,14 @@ const RoleModelsSchema = z.record(
   z.string().trim().min(2).max(80),
   z.string().trim().min(1).max(200),
 );
+const ModelLadderSchema = z.record(
+  z.string().trim().min(2).max(80),
+  z.union([
+    z.string().trim().min(1).max(200).transform((model) => [model]),
+    z.array(z.string().trim().min(1).max(200)).min(1).max(5),
+  ]),
+);
+const PricesSchema = z.record(z.string().trim().min(2).max(300), z.number().nonnegative().max(10_000));
 const ExtraArgumentsSchema = z.record(z.string(), z.array(z.string().max(2_000)).max(40));
 type RawEnvironment = z.infer<typeof RawEnvironmentSchema>;
 
@@ -89,11 +102,16 @@ export type OrchestratorConfiguration = {
   maxParallelAgents: number;
   maxParallelTasks: number;
   maxTokensPerTask: number | undefined;
+  maxDollarsPerTask: number | undefined;
   /** Coding-agent CLIs on this machine, in order of preference. */
-  agents: Omit<CliAgentOptions, "collect" | "maxAgents"> | undefined;
+  agents: Omit<CliAgentOptions, "collect" | "maxAgents" | "order" | "guidance" | "isolation" | "closed"> | undefined;
+  /** Whether connected agents and the project checks are kept inside their own folders. */
+  isolation: IsolationKind;
   /** An existing repository to change, instead of starting a new project for each task. */
   project: LocalProjectOptions | undefined;
   workspaceRoot: string;
+  /** Where results of agents and notes about the project are kept. */
+  stateFolder: string;
   executionArchiveRoot: string;
   openRouter:
     | { kind: "disabled" }
@@ -151,6 +169,8 @@ export function parseOrchestratorConfiguration(
       ? {}
       : parseNameMap(environment.SISYPHUS_OPENROUTER_ROLE_MODELS, "SISYPHUS_OPENROUTER_ROLE_MODELS");
   const codebuild = codeBuildConfiguration(environment);
+  const agents = agentConfiguration(environment, input);
+  if (agents !== undefined && environment.SISYPHUS_ORCHESTRATOR_MAX_DOLLARS_PER_TASK !== undefined) assertCostIsKnown(agents);
   return {
     apiUrl: environment.SISYPHUS_API_URL.toString().replace(/\/$/u, ""),
     orchestratorToken: environment.SISYPHUS_ORCHESTRATOR_TOKEN,
@@ -161,11 +181,14 @@ export function parseOrchestratorConfiguration(
     maxParallelAgents: environment.SISYPHUS_ORCHESTRATOR_MAX_PARALLEL_AGENTS,
     maxParallelTasks: environment.SISYPHUS_ORCHESTRATOR_MAX_PARALLEL_TASKS,
     maxTokensPerTask: environment.SISYPHUS_ORCHESTRATOR_MAX_TOKENS_PER_TASK,
-    agents: agentConfiguration(environment, input),
+    maxDollarsPerTask: environment.SISYPHUS_ORCHESTRATOR_MAX_DOLLARS_PER_TASK,
+    agents,
+    isolation: environment.SISYPHUS_AGENT_ISOLATION,
     project: projectConfiguration(environment, input),
     workspaceRoot:
       environment.SISYPHUS_ORCHESTRATOR_WORKSPACE_ROOT ??
       resolve(tmpdir(), "sisyphus-engineering-workspaces"),
+    stateFolder: stateFolder(input),
     executionArchiveRoot:
       environment.SISYPHUS_EXECUTION_ARCHIVE_ROOT ??
       resolve(homedir(), "Desktop", "Sisyphus Executions"),
@@ -190,9 +213,19 @@ export function parseAgentSettings(input: NodeJS.ProcessEnv): {
   readonly agents: OrchestratorConfiguration["agents"];
   /** Unchecked descriptions of the operator's own agents, for listing them. */
   readonly custom: unknown;
+  readonly isolation: IsolationKind;
 } {
   const environment = AgentEnvironmentSchema.parse(withoutEmptyValues(input));
-  return { agents: agentConfiguration(environment, input), custom: customConnections(environment) };
+  return { agents: agentConfiguration(environment, input), custom: customConnections(environment), isolation: environment.SISYPHUS_AGENT_ISOLATION };
+}
+
+/** A limit that cannot be kept must not look as if it could. */
+export function assertCostIsKnown(agents: NonNullable<OrchestratorConfiguration["agents"]>): void {
+  const [unknown] = connectionsWithoutCost(agents);
+  if (unknown === undefined) return;
+  throw new Error(unknown.reports === "nothing"
+    ? `A cost limit cannot be kept with ${unknown.label}, because it does not report what it uses. Leave that agent out, or remove the limit.`
+    : `A cost limit cannot be kept with ${unknown.label} yet, because it reports tokens but no price. Set one with SISYPHUS_AGENT_PRICES='{"${unknown.id}": dollars per million tokens}'.`);
 }
 
 /** `NAME=` in an env file means "not set", not "set to nothing". */
@@ -213,7 +246,12 @@ function agentConfiguration(
   if (environment.SISYPHUS_AGENT_CONNECTIONS === undefined) return undefined;
   const connections = resolveConnections(splitNames(environment.SISYPHUS_AGENT_CONNECTIONS), customConnections(environment));
   const roleConnections = parseNameMap(environment.SISYPHUS_AGENT_ROLE_CONNECTIONS, "SISYPHUS_AGENT_ROLE_CONNECTIONS");
-  const models = parseNameMap(environment.SISYPHUS_AGENT_MODELS, "SISYPHUS_AGENT_MODELS");
+  const models = environment.SISYPHUS_AGENT_MODELS === undefined
+    ? {}
+    : ModelLadderSchema.parse(parseJson(environment.SISYPHUS_AGENT_MODELS, "SISYPHUS_AGENT_MODELS"));
+  const prices = environment.SISYPHUS_AGENT_PRICES === undefined
+    ? {}
+    : PricesSchema.parse(parseJson(environment.SISYPHUS_AGENT_PRICES, "SISYPHUS_AGENT_PRICES"));
   const extraArguments = environment.SISYPHUS_AGENT_ARGUMENTS === undefined
     ? {}
     : ExtraArgumentsSchema.parse(parseJson(environment.SISYPHUS_AGENT_ARGUMENTS, "SISYPHUS_AGENT_ARGUMENTS"));
@@ -226,6 +264,7 @@ function agentConfiguration(
     connections,
     roleConnections,
     models,
+    prices,
     extraArguments,
     timeoutMs: environment.SISYPHUS_AGENT_TIMEOUT_MINUTES * 60_000,
     stallTimeoutMs: environment.SISYPHUS_AGENT_STALL_MINUTES * 60_000,

@@ -30,10 +30,11 @@ import type {
 import {
   AgentCrashError,
   AgentInfrastructureError,
+  BudgetExceededError,
   costOf,
-  TokenBudgetExceededError,
   withInfrastructureRetry,
   type BackoffPolicy,
+  type Spend,
 } from "./failures.js";
 import {
   attributeExecutionFailures,
@@ -48,15 +49,24 @@ import {
   createLocalStaticFallbackReviewProposal,
 } from "./local-static-fallback.js";
 import { TaskOperationCoordinator } from "./operation-coordinator.js";
+import { commitMessage } from "./result-text.js";
 import { scanChangedFiles, scanWorkspace, type SafetyFinding } from "./safety-gate.js";
 import { runDependencyGraph, SerialQueue } from "./scheduler.js";
-import { UnchangedWorkError, type ProjectKind, type ProposalResult, type SpecialistClient } from "./specialist-client.js";
+import {
+  UnchangedWorkError,
+  type Difficulty,
+  type ProjectKind,
+  type ProposalResult,
+  type SpecialistClient,
+} from "./specialist-client.js";
 import type { WorkforcePlan } from "./workforce-planning.js";
 import type { AgentCheckout, ProjectContextFile, TaskWorkspace, WorkspaceManager } from "./workspaces.js";
+import type { Attempt } from "./memory/result-log.js";
 import {
   assignmentPhase,
   deriveProductContract,
   validateProposalPolicy,
+  workKind,
 } from "./workforce-policy.js";
 
 const maximumAttempts = 3;
@@ -72,6 +82,7 @@ interface PreparedAssignment {
   readonly requirement: EngineeringRequirement;
   readonly skills: readonly SelectedEngineeringSkill[];
   readonly phase: "build" | "review";
+  readonly difficulty: Difficulty | undefined;
 }
 
 type AssignmentResult =
@@ -166,7 +177,32 @@ interface Run {
   readonly preparedByAgentId: ReadonlyMap<string, PreparedAssignment>;
   readonly buildAssignments: readonly PreparedAssignment[];
   readonly reviewAssignments: readonly PreparedAssignment[];
+  readonly plan: WorkforcePlan;
   readonly dependsOn: ReadonlyMap<string, readonly string[]>;
+}
+
+/** Everything needed to continue a run in another process. */
+export interface RunCheckpoint {
+  readonly plan: WorkforcePlan;
+  readonly operation: EngineeringOperationSummary;
+  readonly baseCommit: string;
+  /** The finished work, and the agents that did it in the order of their merges. */
+  readonly merged: { readonly commitId: string; readonly agentIds: readonly string[] } | undefined;
+  /** The merged work has passed its reviews. */
+  readonly reviewed: boolean;
+  readonly tokens: number;
+  readonly dollars: number;
+  readonly unpriced: string | undefined;
+}
+
+/** What one run can teach the next one. */
+export interface RunLessons {
+  /** Every try of a builder whose outcome is known. */
+  readonly attempts: readonly Attempt[];
+  /** From agents whose work passed. */
+  readonly notes: readonly string[];
+  /** Faults that a check or a review found in the work of an agent. */
+  readonly problems: readonly string[];
 }
 
 export interface WorkforceExecutionDependencies {
@@ -180,6 +216,7 @@ export interface WorkforceExecutionDependencies {
   readonly limits: {
     readonly maxParallelAgents: number;
     readonly maxTokensPerTask?: number | undefined;
+    readonly maxDollarsPerTask?: number | undefined;
     readonly backoff?: BackoffPolicy;
   };
   readonly signal?: AbortSignal | undefined;
@@ -199,6 +236,15 @@ export interface WorkforceExecutionDependencies {
     readonly evidence: string;
     readonly score: EngineeringScore;
   }) => Promise<void>;
+  /** Called once at the end of a run that was not stopped. */
+  readonly learn?: ((lessons: RunLessons) => Promise<void>) | undefined;
+  /** Called whenever finished work was merged, and at the end of a run that did not pass. */
+  readonly saveCheckpoint?: ((state: RunCheckpoint, workspace: TaskWorkspace) => Promise<void>) | undefined;
+  /** Continues an earlier run with its plan and its finished work. */
+  readonly resume?: {
+    readonly state: RunCheckpoint;
+    readonly loadWork: (workspace: TaskWorkspace) => Promise<void>;
+  } | undefined;
 }
 
 /** Runs one leased task from plan to verified result. Create a new instance for each task. */
@@ -210,17 +256,33 @@ export class WorkforceExecution {
   readonly #judgedAgentIds = new Set<string>();
   /** Agents that looked at a failed check and found nothing to change in their own work. */
   readonly #clearedAgentIds = new Set<string>();
+  readonly #attempts: Attempt[] = [];
+  /** The last accepted try of each builder. Its outcome is known once the merged project was checked. */
+  readonly #openAttempts = new Map<string, { readonly attempt: Omit<Attempt, "outcome">; readonly note: string | undefined }>();
+  readonly #notes: string[] = [];
+  readonly #problems = new Set<string>();
   /** Builders and reviewers in the order in which their work was last merged. */
   readonly #mergeOrder: string[] = [];
   #tokens = 0;
+  #dollars = 0;
+  /** An agent that used tokens without saying what they cost. */
+  #unpriced: string | undefined;
   #result: ResultLocation | undefined;
   /** The last state in which every finished piece of work was merged. */
   #merged: IntegratedWorkspace | undefined;
+  #reviewedCommit: string | undefined;
 
   public constructor(private readonly dependencies: WorkforceExecutionDependencies) {
     this.#signal = dependencies.signal === undefined
       ? this.#stop.signal
       : AbortSignal.any([this.#stop.signal, dependencies.signal]);
+    const earlier = dependencies.resume?.state;
+    if (earlier === undefined) return;
+    this.#tokens = earlier.tokens;
+    this.#dollars = earlier.dollars;
+    this.#unpriced = earlier.unpriced;
+    this.#mergeOrder.push(...(earlier.merged?.agentIds ?? []));
+    if (earlier.reviewed) this.#reviewedCommit = earlier.merged?.commitId;
   }
 
   get #project(): ProjectKind {
@@ -232,16 +294,32 @@ export class WorkforceExecution {
     return this.#tokens;
   }
 
+  /** What the agents cost so far, or undefined when at least one of them did not say. */
+  public get dollarsUsed(): number | undefined {
+    return this.#unpriced === undefined ? this.#dollars : undefined;
+  }
+
   /** Resolves to the place where the result was saved, or undefined when there was nothing safe to save. */
   public async run(task: LeasedEngineeringTask): Promise<ResultLocation | undefined> {
     let workspace: TaskWorkspace | undefined;
     let coordinator: TaskOperationCoordinator | undefined;
     let run: Run | undefined;
+    let stopped = false;
     const heartbeat = this.#startHeartbeat();
     try {
       await this.#assertExecutionPermitted();
-      workspace = await this.dependencies.workspaces.createTaskWorkspace(task.operation.id, this.dependencies.target);
-      const plan = await this.#plan(task, workspace);
+      const earlier = this.dependencies.resume?.state;
+      const { target } = this.dependencies;
+      workspace = await this.dependencies.workspaces.createTaskWorkspace(
+        task.operation.id,
+        // The finished work fits on exactly the commit it started from.
+        target === undefined || earlier === undefined ? target : { ...target, baseRef: earlier.baseCommit },
+      );
+      if (earlier?.merged !== undefined) {
+        await this.dependencies.resume?.loadWork(workspace);
+        this.#merged = await this.dependencies.workspaces.resetIntegration(workspace, earlier.merged.commitId);
+      }
+      const plan = earlier?.plan ?? (await this.#plan(task, workspace));
       const initial = this.#hire(task, plan);
       coordinator = new TaskOperationCoordinator({
         initial,
@@ -251,8 +329,10 @@ export class WorkforceExecution {
         task,
         workspace,
         coordinator,
+        plan,
         dependsOn: new Map(plan.requirements.map(({ id, dependsOn }) => [id, dependsOn ?? []])),
       });
+      await this.#saveCheckpoint(run);
 
       const built = await this.#runBuildGraph(run, plan);
       if (built.kind === "failed") {
@@ -260,21 +340,49 @@ export class WorkforceExecution {
         await this.#blockAssignments(run, built.failures);
         return this.#result;
       }
-      const reviewed = await this.#runReviewCycle(run, built.integration);
-      if (reviewed !== undefined) await this.#verify(run, reviewed);
+      const reviewed = built.integration.commitId === this.#reviewedCommit
+        ? built.integration
+        : await this.#runReviewCycle(run, built.integration);
+      if (reviewed !== undefined) {
+        if (this.#unresolvedRequirementIds.size === 0) this.#reviewedCommit = reviewed.commitId;
+        await this.#saveCheckpoint(run);
+        await this.#verify(run, reviewed);
+      }
       return this.#result;
     } catch (error: unknown) {
-      if (await this.#wasStopped(error)) return undefined;
+      stopped = await this.#wasStopped(error);
+      if (stopped) return undefined;
       // Saving is a courtesy here. The original failure is what the operator must see.
       if (run !== undefined) await this.#keepPartialResult(run).catch(() => undefined);
       await this.#reportFailure(task, coordinator, error);
       return this.#result;
     } finally {
       clearInterval(heartbeat);
+      if (run !== undefined && run.coordinator.current().status !== "approved") await this.#saveCheckpoint(run);
+      if (!stopped) {
+        await this.dependencies.learn?.({ attempts: this.#attempts, notes: this.#notes, problems: [...this.#problems] })
+          // Learning is a bonus. A full disk must not hide a finished result.
+          .catch(() => undefined);
+      }
       if (workspace !== undefined) {
         await this.dependencies.workspaces.cleanup(workspace).catch(() => undefined);
       }
     }
+  }
+
+  /** Losing a checkpoint costs time later. It must not cost the work that is going on now. */
+  async #saveCheckpoint(run: Run): Promise<void> {
+    const merged = this.#merged;
+    await this.dependencies.saveCheckpoint?.({
+      plan: run.plan,
+      operation: run.coordinator.current(),
+      baseCommit: run.workspace.baseCommit,
+      merged: merged === undefined ? undefined : { commitId: merged.commitId, agentIds: [...this.#mergeOrder] },
+      reviewed: merged !== undefined && merged.commitId === this.#reviewedCommit,
+      tokens: this.#tokens,
+      dollars: this.#dollars,
+      unpriced: this.#unpriced,
+    }, run.workspace).catch(() => undefined);
   }
 
   /** Keeps the lease alive during long agent runs and stops the agents as soon as an administrator does. */
@@ -310,6 +418,7 @@ export class WorkforceExecution {
             modelTier: task.modelTier,
             project: this.#project,
             checkout,
+            maxDollars: this.#dollarsLeft(),
             signal: this.#signal,
             ...(projectContext === undefined ? {} : { projectContext }),
           }));
@@ -322,15 +431,28 @@ export class WorkforceExecution {
   }
 
   #hire(task: LeasedEngineeringTask, plan: WorkforcePlan): EngineeringOperationSummary {
-    const assignments = plan.requirements.map((requirement) =>
-      newAgent({
+    const assignments = plan.requirements.map((requirement): EngineeringAgentSummary => {
+      const finished = this.dependencies.resume?.state.operation.agents.find(({ id, requirementIds }) =>
+        requirementIds[0] === requirement.id && this.#mergeOrder.includes(id));
+      if (finished !== undefined) {
+        // It keeps its identity, because its branch carries it, and gets a fresh set of attempts.
+        return {
+          ...finished,
+          iteration: 1,
+          status: "completed",
+          activity: "waiting-for-integration",
+          activityDetail: "Finished before the run was continued.",
+          updatedAt: new Date().toISOString(),
+        };
+      }
+      return newAgent({
         role: requirement.specialistRole,
-        model: this.#modelFor(task, requirement.specialistRole),
+        model: this.#modelFor(task, { role: requirement.specialistRole, difficulty: requirement.difficulty }),
         requirementId: requirement.id,
         activity: "planning-work",
         detail: "Waiting for an isolated workspace.",
-      }),
-    );
+      });
+    });
     return EngineeringOperationSummarySchema.parse({
       ...task.operation,
       status: "working",
@@ -345,12 +467,20 @@ export class WorkforceExecution {
     });
   }
 
-  async #prepare(input: Pick<Run, "task" | "workspace" | "coordinator" | "dependsOn">): Promise<Run> {
+  async #prepare(input: Pick<Run, "task" | "workspace" | "coordinator" | "plan" | "dependsOn">): Promise<Run> {
     const { coordinator } = input;
+    const difficulties = new Map(input.plan.requirements.map(({ id, difficulty }) => [id, difficulty]));
+    const finished = coordinator.current().agents.filter(({ id }) => this.#mergeOrder.includes(id)).length;
     await coordinator.transition({
       reduce: (current) => current,
       events: (current) => [
-        event(current.id, "SPECIFICATION_CREATED", "Sisyphus created a requirement specification from the request."),
+        event(
+          current.id,
+          "SPECIFICATION_CREATED",
+          this.dependencies.resume === undefined
+            ? "Sisyphus created a requirement specification from the request."
+            : `Sisyphus continues an earlier run: ${finished} of ${current.requirements.length} requirements are already finished.`,
+        ),
         event(
           current.id,
           "AGENTS_HIRED",
@@ -366,7 +496,7 @@ export class WorkforceExecution {
         if (requirement === undefined) {
           throw new Error("An engineering assignment is missing its requirement.");
         }
-        return this.#prepareAssignment({ ...input, agent, requirement });
+        return this.#prepareAssignment({ ...input, agent, requirement, difficulty: difficulties.get(requirement.id) });
       }),
     );
     const reviewAssignments = prepared.filter((assignment) => assignment.phase === "review");
@@ -407,6 +537,7 @@ export class WorkforceExecution {
     readonly coordinator: TaskOperationCoordinator;
     readonly agent: EngineeringAgentSummary;
     readonly requirement: EngineeringRequirement;
+    readonly difficulty: Difficulty | undefined;
   }): Promise<PreparedAssignment> {
     await this.#assertExecutionPermitted();
     const phase = assignmentPhase(input.agent.role);
@@ -455,6 +586,7 @@ export class WorkforceExecution {
       requirement: input.requirement,
       skills: selectedSkills,
       phase,
+      difficulty: input.difficulty,
     };
   }
 
@@ -464,13 +596,17 @@ export class WorkforceExecution {
    */
   async #runBuildGraph(run: Run, plan: WorkforcePlan): Promise<IntegrationResult> {
     const merges = new SerialQueue();
-    let head: IntegratedWorkspace | undefined;
-    const byRequirementId = new Map(run.buildAssignments.map((assignment) => [assignment.requirement.id, assignment]));
+    let head = this.#merged;
+    const byRequirementId = new Map(
+      run.buildAssignments
+        .filter(({ agentId }) => !this.#mergeOrder.includes(agentId))
+        .map((assignment) => [assignment.requirement.id, assignment]),
+    );
     const dependencies = new Map(plan.requirements.map((requirement) => [requirement.id, requirement.dependsOn ?? []]));
     const outcomes = await runDependencyGraph({
-      nodes: run.buildAssignments.map(({ requirement }) => ({
-        id: requirement.id,
-        dependsOn: (dependencies.get(requirement.id) ?? []).filter((id) => byRequirementId.has(id)),
+      nodes: [...byRequirementId.keys()].map((id) => ({
+        id,
+        dependsOn: (dependencies.get(id) ?? []).filter((dependency) => byRequirementId.has(dependency)),
       })),
       concurrency: this.dependencies.limits.maxParallelAgents,
       run: async (requirementId) => {
@@ -480,7 +616,10 @@ export class WorkforceExecution {
           baseCommit: head?.commitId,
           projectContext: await this.#contextFor(run, head, assignment),
         }));
-        const result = await this.#runAssignment({ run, assignment, ...start });
+        // What was wrong in the earlier run is the best thing to know before trying again.
+        const earlier = this.dependencies.resume?.state.operation.evidence
+          .findLast((item) => item.requirementId === requirementId && item.outcome === "failed")?.detail;
+        const result = await this.#runAssignment({ run, assignment, ...start, ...(earlier === undefined ? {} : { feedback: earlier }) });
         if (result.kind !== "completed") throw new AssignmentFailedError(failuresFromResults([result], run.preparedByAgentId));
         const first = await merges.run(async () => {
           const outcome = await this.#merge(run, [result], head?.commitId);
@@ -670,6 +809,12 @@ export class WorkforceExecution {
     reason: string,
   ): Promise<IntegratedWorkspace | undefined> {
     const assignments = [...corrections.keys()].flatMap((agentId) => run.preparedByAgentId.get(agentId) ?? []);
+    for (const [agentId, items] of corrections) {
+      const certain = items.find((item) => item.optional !== true && item.confidence >= penaltyConfidence);
+      if (certain === undefined) continue;
+      this.#settleAttempt(agentId, "failed");
+      this.#problems.add(`${certain.check}: ${certain.detail}`);
+    }
     const startAttempts = new Map(
       assignments.map(({ agentId }) => [
         agentId,
@@ -810,7 +955,11 @@ export class WorkforceExecution {
       ) {
         if (isGuess) guesses += 1;
         const trace = failureTrace(execution.result);
-        const feedback = `The merged project failed its checks. Fix the cause in the code; do not weaken or remove a check.`;
+        const feedback = [
+          "The merged project failed its checks. Compare what the failed check expects with the request, then fix the cause.",
+          "Never change, weaken or remove a check that the project had before this request.",
+          "Only a test that was written for this request can be the mistake itself: if it expects something that the request does not say, correct the test instead of the code.",
+        ].join(" ");
         const alsoAsked = others.filter(({ agentId }) => this.#mayAsk(run, agentId));
         const corrected = await this.#correct(
           run,
@@ -1000,9 +1149,10 @@ export class WorkforceExecution {
       const { result } = await this.#execute(run, rest, "package");
       if (result === undefined) return undefined;
       if (result.passed) {
-        const kept = run.buildAssignments
-          .map(({ requirement }) => requirement.id)
-          .filter((id) => !leftOut.has(id) && !this.#unresolvedRequirementIds.has(id));
+        const passing = run.buildAssignments
+          .filter(({ requirement }) => !leftOut.has(requirement.id) && !this.#unresolvedRequirementIds.has(requirement.id));
+        for (const { agentId } of passing) this.#settleAttempt(agentId, "passed");
+        const kept = passing.map(({ requirement }) => requirement.id);
         return { integration: rest, kept: new Set(kept), leftOut };
       }
       const next = attributeExecutionFailures(result, this.#suspects(run).filter(({ requirementId }) => !leftOut.has(requirementId)))[0];
@@ -1036,7 +1186,7 @@ export class WorkforceExecution {
       task: run.workspace,
       commitId: integration.commitId,
       branch: `sisyphus/${run.task.operation.id}${complete ? "" : "-needs-attention"}`,
-      summary: run.task.operation.requestSummary,
+      summary: commitMessage(run.coordinator.current(), state === "part" ? [...leftOut] : []),
     });
     this.#result = {
       kind: "branch",
@@ -1139,9 +1289,17 @@ export class WorkforceExecution {
       const reassigned =
         (attempt === maximumAttempts || repeated) &&
         client.hasFallbackModel({ modelTier: task.modelTier, role: assignment.role });
+      const { role, difficulty } = assignment;
+      const writtenBy = assignment.phase === "review"
+        ? run.buildAssignments.flatMap(({ agentId }) => coordinator.current().agents.find(({ id }) => id === agentId)?.model ?? [])
+        : undefined;
+      const work = { role, difficulty, ...(writtenBy === undefined ? {} : { writtenBy }) };
+      const model = this.#modelFor(task, { ...work, iteration: attempt, reassigned });
+      // A failed attempt can also have moved the work to a stronger model of the same agent.
+      const moved = reassigned || (attempt > 1 && model !== this.#modelFor(task, { ...work, iteration: attempt - 1 }));
       const workingAgent: EngineeringAgentSummary = {
         ...readAgent(),
-        model: this.#modelFor(task, assignment.role, reassigned),
+        model,
         iteration: attempt,
         status: "working",
         activity: assignment.phase === "review" ? "reviewing-failure" : "editing-files",
@@ -1154,13 +1312,23 @@ export class WorkforceExecution {
       await coordinator.transition({
         reduce: (current) => ({ ...replaceAgent(current, workingAgent), status: "working" }),
         events: (current) => [
-          ...(reassigned
+          ...(moved
             ? [event(current.id, "AGENT_REASSIGNED", `${workingAgent.role} moved to ${workingAgent.model} for this attempt.`)]
             : []),
           event(current.id, "AGENT_STARTED", `${workingAgent.role} started iteration ${attempt} for ${assignment.requirement.id}.`),
         ],
       });
       let checkout: AgentCheckout | undefined;
+      const attemptedAt = Date.now();
+      let answered: ProposalResult | undefined;
+      const describeAttempt = (): Omit<Attempt, "outcome"> => ({
+        model: answered?.model ?? model,
+        kind: workKind(assignment.role),
+        difficulty,
+        durationMs: Date.now() - attemptedAt,
+        tokens: answered?.tokens,
+        dollars: answered?.dollars,
+      });
       try {
         const answer = await withInfrastructureRetry({
           signal: this.#signal,
@@ -1178,10 +1346,11 @@ export class WorkforceExecution {
               modelTier: task.modelTier,
               project: this.#project,
               requirement: assignment.requirement,
-              role: assignment.role,
+              ...work,
               iteration: attempt,
               skills: assignment.skills,
               checkout,
+              maxDollars: this.#dollarsLeft(),
               signal: this.#signal,
               ...(feedback === undefined ? {} : { feedback }),
               ...(input.projectContext === undefined ? {} : { projectContext: input.projectContext }),
@@ -1201,6 +1370,7 @@ export class WorkforceExecution {
             });
           },
         });
+        answered = answer;
         const digest = proposalDigest(answer.proposal);
         if (digest === rejectedDigest) {
           throw new RepeatedProposalError(feedback ?? "The same change was already rejected.");
@@ -1238,6 +1408,9 @@ export class WorkforceExecution {
                 },
               }),
         });
+        if (assignment.phase === "build") {
+          this.#openAttempts.set(assignment.agentId, { attempt: describeAttempt(), note: answer.note });
+        }
         const completedAgent: EngineeringAgentSummary = {
           ...workingAgent,
           model: answer.model,
@@ -1265,7 +1438,7 @@ export class WorkforceExecution {
         };
       } catch (error: unknown) {
         // Stopping, or running out of budget, ends the task. It is not something the agent did wrong.
-        if (this.#signal.aborted || error instanceof EngineeringExecutionStoppedError || error instanceof TokenBudgetExceededError) {
+        if (this.#signal.aborted || error instanceof EngineeringExecutionStoppedError || error instanceof BudgetExceededError) {
           throw error;
         }
         if (input.mayLeaveUnchanged === true && error instanceof UnchangedWorkError) {
@@ -1284,6 +1457,7 @@ export class WorkforceExecution {
         }
         const infrastructure = error instanceof AgentInfrastructureError;
         const crashed = error instanceof AgentCrashError;
+        if (!infrastructure && assignment.phase === "build") this.#attempts.push({ ...describeAttempt(), outcome: "failed" });
         const message = (error instanceof Error ? error.message : "The agent did not return an accepted change.").slice(0, 2_000);
         const finalAttempt = infrastructure || attempt === maximumAttempts;
         repeated = error instanceof RepeatedProposalError;
@@ -1435,8 +1609,11 @@ export class WorkforceExecution {
     };
   }
 
-  #modelFor(task: LeasedEngineeringTask, role: string, reassigned = false): string {
-    return this.dependencies.client?.modelForRole({ modelTier: task.modelTier, role, reassigned }) ?? "local-static-fallback";
+  #modelFor(
+    task: LeasedEngineeringTask,
+    work: Omit<Parameters<SpecialistClient["modelForRole"]>[0], "modelTier">,
+  ): string {
+    return this.dependencies.client?.modelForRole({ modelTier: task.modelTier, ...work }) ?? "local-static-fallback";
   }
 
   /** Merges the branches in order. After a conflict, only the agent whose branch did not fit does its work again. */
@@ -1490,6 +1667,7 @@ export class WorkforceExecution {
         this.#mergeOrder.push(agentId);
       }
       this.#merged = { workspace: integration.workspace, commitId: integration.commitId };
+      await this.#saveCheckpoint(run);
       return { kind: "integrated", integration: this.#merged };
     }
     const result = pending.find((candidate) => candidate.branch === integration.branch);
@@ -1647,6 +1825,9 @@ export class WorkforceExecution {
     attribution: Attribution | undefined,
   ): Promise<void> {
     if (result === undefined) return;
+    // A result that nobody tested or reviewed proves nothing about the agents.
+    const isJudged = run.reviewAssignments.length > 0 || result.checks.some((check) => check.status === "passed");
+    if (result.passed && !isJudged) this.#attempts.length = 0;
     const durationMs = result.checks.reduce((total, check) => total + check.durationMs, 0);
     const outcomes = run.coordinator.current().agents.flatMap((agent): readonly {
       readonly agent: EngineeringAgentSummary;
@@ -1662,6 +1843,9 @@ export class WorkforceExecution {
         ? [{ agent, prepared, outcome: "failed" }]
         : [];
     });
+    if (!result.passed || isJudged) {
+      for (const { agent, outcome } of outcomes) this.#settleAttempt(agent.id, outcome);
+    }
     await Promise.all(
       outcomes.map(({ agent, prepared, outcome }) =>
         this.#recordSkillOutcome({
@@ -1680,6 +1864,14 @@ export class WorkforceExecution {
     );
   }
 
+  #settleAttempt(agentId: string, outcome: Attempt["outcome"]): void {
+    const open = this.#openAttempts.get(agentId);
+    if (open === undefined) return;
+    this.#openAttempts.delete(agentId);
+    this.#attempts.push({ ...open.attempt, outcome });
+    if (outcome === "passed" && open.note !== undefined) this.#notes.push(open.note);
+  }
+
   /** One agent gets one verdict per task, however many stages report on it. */
   async #recordSkillOutcome(input: Parameters<WorkforceExecutionDependencies["recordSkillOutcome"]>[0]): Promise<void> {
     if (this.#judgedAgentIds.has(input.agent.id)) return;
@@ -1688,21 +1880,53 @@ export class WorkforceExecution {
   }
 
   /** Counts what an agent run cost, whether or not it led to anything. */
-  async #charge<T extends { readonly tokens: number | undefined }>(run: Promise<T>): Promise<T> {
+  async #charge<T extends Spend & { readonly model: string }>(run: Promise<T>): Promise<T> {
     try {
       const result = await run;
-      this.#tokens += result.tokens ?? 0;
+      this.#count(result, result.model);
       return result;
     } catch (error: unknown) {
-      this.#tokens += costOf(error);
+      const spend = costOf(error);
+      // A run that never started, or was killed before it reported anything, tells nothing about its cost.
+      this.#count({ tokens: spend.tokens ?? 0, dollars: spend.dollars }, "An agent");
       throw error;
     }
   }
 
+  #count({ tokens, dollars }: Spend, model: string): void {
+    this.#tokens += tokens ?? 0;
+    this.#dollars += dollars ?? 0;
+    if (dollars === undefined && tokens !== 0) this.#unpriced ??= model;
+  }
+
   /** Checked before an agent starts. Work that is already paid for is always used. */
   #assertBudget(): void {
-    const limit = this.dependencies.limits.maxTokensPerTask;
-    if (limit !== undefined && this.#tokens >= limit) throw new TokenBudgetExceededError(this.#tokens, limit);
+    const { maxTokensPerTask: tokens, maxDollarsPerTask: dollars } = this.dependencies.limits;
+    if (tokens !== undefined && this.#tokens >= tokens) {
+      throw new BudgetExceededError(
+        "Token budget",
+        `The task has used ${this.#tokens} tokens, so its limit of ${tokens} allows no further agent run.`,
+      );
+    }
+    if (dollars === undefined) return;
+    if (this.#dollars >= dollars) {
+      throw new BudgetExceededError(
+        "Cost budget",
+        `The task has cost $${this.#dollars.toFixed(2)}, so its limit of $${dollars.toFixed(2)} allows no further agent run.`,
+      );
+    }
+    if (this.#unpriced !== undefined) {
+      throw new BudgetExceededError(
+        "Cost budget",
+        `${this.#unpriced} did not say what its work cost, so the limit of $${dollars.toFixed(2)} cannot be kept. Set its price with SISYPHUS_AGENT_PRICES.`,
+      );
+    }
+  }
+
+  /** An agent that can limit itself gets what is left, so one long run cannot use far more. */
+  #dollarsLeft(): number | undefined {
+    const limit = this.dependencies.limits.maxDollarsPerTask;
+    return limit === undefined ? undefined : limit - this.#dollars;
   }
 
   async #assertExecutionPermitted(): Promise<void> {
@@ -1734,8 +1958,9 @@ export class WorkforceExecution {
     error: unknown,
   ): Promise<void> {
     const detail = error instanceof Error ? error.message : "The engineering orchestrator encountered an unknown failure.";
-    const check = error instanceof TokenBudgetExceededError ? "Token budget" : "Engineering orchestrator";
-    const failure = evidence({ check, outcome: error instanceof TokenBudgetExceededError ? "blocked" : "failed", detail });
+    const overBudget = error instanceof BudgetExceededError;
+    const check = overBudget ? error.check : "Engineering orchestrator";
+    const failure = evidence({ check, outcome: overBudget ? "blocked" : "failed", detail });
     const events = [event(task.operation.id, "WORKFLOW_BLOCKED", `The task could not finish: ${detail}`)];
     if (coordinator === undefined) {
       await this.dependencies.publish(task, block(task.operation, failure), events);

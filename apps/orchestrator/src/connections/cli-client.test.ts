@@ -6,7 +6,7 @@ import test, { type TestContext } from "node:test";
 import { AgentCrashError, AgentInfrastructureError, costOf } from "../failures.js";
 import type { ProposalInput } from "../specialist-client.js";
 import { WorkspaceManager, type AgentCheckout } from "../workspaces.js";
-import { CliAgentClient, type CliAgentOptions } from "./cli-client.js";
+import { CliAgentClient, connectionsWithoutCost, type CliAgentOptions } from "./cli-client.js";
 import { resolveConnections } from "./definitions.js";
 import { detectConnections } from "./detection.js";
 
@@ -87,7 +87,7 @@ test("an agent edits its own checkout, never sees the control-plane token, and g
   const { checkout, client, calls } = await setup(context, {
     codex: `${writeApi} console.log(${JSON.stringify(codexAnswer("Added the endpoint."))});`,
   });
-  const result = await client(["codex"], { models: { codex: "some-model" }, extraArguments: { codex: ["--search"] } })
+  const result = await client(["codex"], { models: { codex: ["some-model"] }, extraArguments: { codex: ["--search"] } })
     .proposePatch(work(checkout));
   assert.deepEqual(result.change?.changedPaths, ["api/health.js"]);
   assert.equal(result.proposal.summary, "Added the endpoint.");
@@ -204,7 +204,7 @@ test("does not take what the agent said about its work for a provider problem", 
     qwen: `console.log(${JSON.stringify(said)}); process.exit(1);`,
   });
   await assert.rejects(client(["claude-code"]).proposePatch(work(checkout)), (error: unknown) =>
-    error instanceof AgentCrashError && costOf(error) === 42);
+    error instanceof AgentCrashError && costOf(error).tokens === 42);
   await assert.rejects(client(["qwen"]).proposePatch(work(checkout)), AgentCrashError);
 });
 
@@ -213,6 +213,74 @@ test("reports what a run without a result has cost", async (context) => {
     claude: `console.log(${JSON.stringify(claudeAnswer("Nothing to do."))});`,
   });
   for (const role of ["backend", "qa tester"]) {
-    await assert.rejects(client(["claude-code"]).proposePatch(work(checkout, role)), (error: unknown) => costOf(error) === 15);
+    await assert.rejects(client(["claude-code"]).proposePatch(work(checkout, role)), (error: unknown) => costOf(error).tokens === 15);
   }
+});
+
+test("uses a stronger model for hard work and after a failed attempt", async (context) => {
+  const { checkout, client, calls } = await setup(context, {
+    claude: `${writeApi} fs.appendFileSync("api/health.js", String(Math.random())); console.log(${JSON.stringify(claudeAnswer("Done."))});`,
+  });
+  const team = client(["claude-code"], { models: { "claude-code": ["small", "large"] } });
+  assert.equal((await team.proposePatch(work(checkout, "backend", { difficulty: "easy" }))).model, "claude-code:small");
+  assert.equal((await team.proposePatch(work(checkout, "backend", { difficulty: "easy", iteration: 2 }))).model, "claude-code:large");
+  assert.equal((await team.proposePatch(work(checkout, "backend", { difficulty: "hard" }))).model, "claude-code:large");
+  assert.deepEqual((await calls()).map(({ args }) => args[args.indexOf("--model") + 1]), ["small", "large", "large"]);
+});
+
+test("knows what a run cost, from the CLI or from its price", async (context) => {
+  const claude = JSON.stringify({ ...JSON.parse(claudeAnswer("Done.")), total_cost_usd: 0.25 });
+  const { checkout, client, calls } = await setup(context, {
+    claude: `${writeApi} console.log(${JSON.stringify(claude)});`,
+    codex: `${writeApi} console.log(${JSON.stringify(codexAnswer("Done."))});`,
+  });
+  assert.equal((await client(["claude-code"]).proposePatch(work(checkout, "backend", { maxDollars: 1.5 }))).dollars, 0.25);
+  // The CLI ends the run itself when it reaches what is left of the limit.
+  const [call] = await calls();
+  assert.equal(call?.args[(call?.args.indexOf("--max-budget-usd") ?? 0) + 1], "1.50");
+  assert.equal((await client(["codex"]).proposePatch(work(checkout))).dollars, undefined);
+  // 120 tokens at 5 dollars per million.
+  assert.equal((await client(["codex"], { prices: { codex: 5 } }).proposePatch(work(checkout))).dollars?.toFixed(6), "0.000600");
+});
+
+test("counts what an agent used before it had to be stopped", async (context) => {
+  const step = JSON.stringify({ type: "step_finish", part: { cost: 0.5, tokens: { input: 100, output: 10, reasoning: 0 } } });
+  const { checkout, client } = await setup(context, {
+    opencode: `console.log(${JSON.stringify(step)}); setInterval(() => undefined, 1000);`,
+  });
+  await assert.rejects(client(["opencode"], { stallTimeoutMs: 700 }).proposePatch(work(checkout)), (error: unknown) =>
+    error instanceof AgentInfrastructureError && costOf(error).dollars === 0.5 && costOf(error).tokens === 110);
+});
+
+test("names the agents whose cost cannot be known", () => {
+  const connections = resolveConnections(["claude-code", "codex", "aider"]);
+  const unknown = (prices: Record<string, number>, models: Record<string, string[]> = {}) =>
+    connectionsWithoutCost({ connections, prices, models }).map(({ id }) => id);
+  assert.deepEqual(unknown({}), ["codex", "aider"]);
+  assert.deepEqual(unknown({ codex: 2 }), ["aider"]);
+  assert.deepEqual(unknown({ "codex:small": 2 }, { codex: ["small", "large"] }), ["codex", "aider"]);
+});
+
+test("lets the results order the builders, and gives the review to someone who did not write the code", async (context) => {
+  const { client } = await setup(context, {});
+  const team = client(["codex", "gemini"], {
+    roleConnections: { frontend: "codex" },
+    order: (agents, kind) => kind === "backend" ? agents.toReversed() : agents,
+  });
+  const model = (role: string, writtenBy?: string[]) => team.modelForRole({ modelTier: "low", role, ...(writtenBy === undefined ? {} : { writtenBy }) });
+  assert.equal(model("backend"), "gemini");
+  assert.equal(model("database"), "codex");
+  // An explicit assignment always wins.
+  assert.equal(model("frontend backend"), "codex");
+  assert.equal(model("qa reviewer", ["gemini"]), "codex");
+  assert.equal(model("qa reviewer", ["codex:large", "codex:small", "gemini"]), "gemini");
+});
+
+test("passes on what earlier runs learned and picks up a note for later", async (context) => {
+  const { checkout, client, calls } = await setup(context, {
+    codex: `${writeApi} console.log(${JSON.stringify(codexAnswer("Added it.\n**Note for later:** the server restarts by itself"))});`,
+  });
+  const result = await client(["codex"], { guidance: () => "Notes:\n- Ports start at 4000" }).proposePatch(work(checkout, "backend", { project: "existing" }));
+  assert.equal(result.note, "the server restarts by itself");
+  assert.match((await calls())[0]?.stdin ?? "", /Note for later:[\s\S]*Ports start at 4000/u);
 });

@@ -41,22 +41,35 @@ export class AgentCrashError extends Error {
   }
 }
 
-const costs = new WeakMap<object, number>();
+/** What agent runs used. Dollars stay undefined when an agent did not say what it cost. */
+export interface Spend {
+  readonly tokens?: number | undefined;
+  readonly dollars?: number | undefined;
+}
 
-/** Remembers what a failed agent run cost, so that a token limit counts it as well. */
-export function withCost<T>(error: T, tokens: number | undefined): T {
-  if (tokens !== undefined && typeof error === "object" && error !== null) costs.set(error, costOf(error) + tokens);
+export function addSpend(left: Spend, right: Spend): Spend {
+  const add = (a: number | undefined, b: number | undefined): number | undefined =>
+    a === undefined ? b : b === undefined ? a : a + b;
+  return { tokens: add(left.tokens, right.tokens), dollars: add(left.dollars, right.dollars) };
+}
+
+const costs = new WeakMap<object, Spend>();
+
+/** Remembers what a failed agent run cost, so that a limit counts it as well. */
+export function withCost<T>(error: T, spend: Spend): T {
+  if (typeof error === "object" && error !== null) costs.set(error, addSpend(costOf(error), spend));
   return error;
 }
 
-export function costOf(error: unknown): number {
-  return typeof error === "object" && error !== null ? costs.get(error) ?? 0 : 0;
+export function costOf(error: unknown): Spend {
+  return typeof error === "object" && error !== null ? costs.get(error) ?? {} : {};
 }
 
-export class TokenBudgetExceededError extends Error {
-  public constructor(used: number, limit: number) {
-    super(`The task has used ${used} tokens, so its limit of ${limit} allows no further agent run.`);
-    this.name = "TokenBudgetExceededError";
+/** The task reached the operator's limit. That is not something an agent did wrong. */
+export class BudgetExceededError extends Error {
+  public constructor(public readonly check: "Token budget" | "Cost budget", message: string) {
+    super(message);
+    this.name = "BudgetExceededError";
   }
 }
 

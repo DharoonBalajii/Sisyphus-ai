@@ -31,7 +31,7 @@ export type SafetyReport = {
 
 const allowedScripts = new Set(["build", "dev", "test", "test:e2e", "lint", "typecheck"]);
 const forbiddenScriptPattern = /(?:^|\s)(?:rm|del|rmdir|curl|wget|powershell|cmd|bash|sh|chmod|chown|sudo|docker|git)\b|[;&|`]|\$\(|>\s*\S/iu;
-const credentialPattern = /\b(?:AKIA[A-Z0-9]{16}|sk-[A-Za-z0-9_-]{20,}|sb_publishable_[A-Za-z0-9_-]{20,}|eyJ[A-Za-z0-9_-]{20,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,})\b/u;
+const credentialPattern = /\b(?:AKIA[A-Z0-9]{16}|sk-[A-Za-z0-9_-]{20,}|gh[oprsu]_[A-Za-z0-9]{36}|github_pat_[A-Za-z0-9_]{40,}|xox[abprs]-[A-Za-z0-9-]{20,}|AIza[A-Za-z0-9_-]{35}|sb_publishable_[A-Za-z0-9_-]{20,}|eyJ[A-Za-z0-9_-]{20,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,})\b/u;
 // A module can be loaded by `from`, a bare `import`, `import()` or `require()`.
 const moduleReference = String.raw`(?:from\s*|import\s*\(?\s*|require\s*\(\s*)["'\x60]`;
 const unsafeSourcePattern = new RegExp(
@@ -180,6 +180,10 @@ function inspectManifest(
       break;
     }
   }
+}
+
+export function looksLikeCredential(text: string): boolean {
+  return credentialPattern.test(text);
 }
 
 function credentialFinding(file: string): SafetyFinding {
